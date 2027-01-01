@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Datasets & Training Outputs
+data/
+outputs/
+outputs_smoke/
+*.pt
+*.pth
+*.ckpt
+*.wav
+*.tar.gz
+*.tar.bz2
+
+# OS / Editor
+.DS_Store
+.ipynb_checkpoints/

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "matcha-dit-vocos"
+version = "0.1.0"
+description = "PyTorch TTS project using Matcha-style acoustic modeling, DiT, and Vocos."
+requires-python = ">= 3.10"
+dependencies = [
+    "torch",
+    "torchaudio",
+    "vocos",
+    "numpy",
+    "scipy",
+    "soundfile",
+    "tqdm",
+    "numba",
+    "g2p-en",
+    "einops",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/matcha_dit"]

@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch.utils.data import Dataset
+
+from .audio import MelSpectrogramExtractor, load_audio
+from .config import AudioConfig
+from .text import EnglishTokenizer
+
+
+def _load_ljspeech_items(
+    data_dir: Path,
+    max_samples: int | None = None,
+) -> list[tuple[str, str]]:
+    metadata_path = data_dir / "metadata.csv"
+    wavs_dir = data_dir / "wavs"
+
+    items: list[tuple[str, str]] = []
+    with metadata_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f, delimiter="|", quoting=csv.QUOTE_NONE)
+        for row in reader:
+            if not row:
+                continue
+            utt_id = row[0].strip()
+            if not utt_id:
+                continue
+            raw_text = row[1].strip() if len(row) > 1 else ""
+            norm_text = row[2].strip() if len(row) > 2 else ""
+            text = norm_text or raw_text
+            if len(text) > 200:
+                continue
+            if not (wavs_dir / f"{utt_id}.wav").exists():
+                continue
+            items.append((utt_id, text))
+
+    if max_samples is not None:
+        items = items[:max_samples]
+    return items
+
+
+def precompute_ljspeech_mels(
+    data_dir: str | Path,
+    cache_dir: str | Path,
+    audio_cfg: AudioConfig,
+    device: str | torch.device = "cpu",
+    max_samples: int | None = None,
+) -> tuple[float, float]:
+    """Precompute normalized float16 mel caches and return dataset (mean, std)."""
+    data_path = Path(data_dir)
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+
+    items = _load_ljspeech_items(data_path, max_samples=max_samples)
+
+    dev = torch.device(device)
+    if dev.type == "cpu" and torch.cuda.is_available():
+        dev = torch.device("cuda")
+    extractor = MelSpectrogramExtractor(audio_cfg).to(dev).eval()
+
+    raw_mels: list[torch.Tensor] = []
+    total_sum = 0.0
+    total_sq_sum = 0.0
+    total_count = 0
+    with torch.no_grad():
+        for utt_id, _ in items:
+            wav_path = data_path / "wavs" / f"{utt_id}.wav"
+            waveform = load_audio(wav_path, target_sr=audio_cfg.sample_rate)
+            waveform = waveform.to(dev)
+            mel = extractor(waveform)
+            if mel.dim() == 3:
+                mel = mel.squeeze(0)
+            mel = mel.detach().to(torch.float32).cpu()
+            raw_mels.append(mel.to(torch.float16))
+            values = mel.to(torch.float64)
+            total_sum += float(values.sum().item())
+            total_sq_sum += float((values * values).sum().item())
+            total_count += values.numel()
+
+    if total_count == 0:
+        mean = float(audio_cfg.mel_mean)
+        std = float(audio_cfg.mel_std)
+    else:
+        mean = total_sum / total_count
+        variance = max(total_sq_sum / total_count - mean * mean, 0.0)
+        std = math.sqrt(variance)
+        if std < 1e-5:
+            std = 1e-5
+
+    for (utt_id, _), mel_f16 in zip(items, raw_mels):
+        normalized = (mel_f16.to(torch.float32) - mean) / std
+        torch.save(
+            normalized.to(torch.float16),
+            cache_path / f"{utt_id}.pt",
+        )
+
+    return float(mean), float(std)
+
+
+class LJSpeechDataset(Dataset):
+    """LJSpeech dataset reading metadata.csv and wavs/{id}.wav."""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        audio_cfg: AudioConfig,
+        tokenizer: EnglishTokenizer,
+        max_mel_len: int = 1000,
+        max_samples: int | None = None,
+        add_blank: bool = True,
+        cache_mels: bool = False,
+        cache_dir: str | Path | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.audio_cfg = audio_cfg
+        self.tokenizer = tokenizer
+        self.max_mel_len = max_mel_len
+        self.add_blank = add_blank
+        self.cache_mels = cache_mels
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        self.extractor = MelSpectrogramExtractor(audio_cfg)
+
+        items = _load_ljspeech_items(self.data_dir, max_samples=max_samples)
+        self.items = items
+        # Pre-encode text once to avoid repeated G2P overhead in DataLoader workers.
+        self.encoded_texts: list[list[int]] = [
+            self.tokenizer.encode(text, add_blank=self.add_blank)
+            for _, text in self.items
+        ]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        utt_id, text = self.items[idx]
+        mel: torch.Tensor | None = None
+
+        if self.cache_dir is not None:
+            cache_path = self.cache_dir / f"{utt_id}.pt"
+            if cache_path.exists():
+                mel = torch.load(cache_path, map_location="cpu", weights_only=True)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+            else:
+                wav_path = self.data_dir / "wavs" / f"{utt_id}.wav"
+                waveform = load_audio(
+                    wav_path, target_sr=self.audio_cfg.sample_rate
+                )
+                with torch.no_grad():
+                    mel = self.extractor(waveform)
+                    mel = self.extractor.normalize(mel)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+                torch.save(
+                    mel.to(torch.float16).cpu(),
+                    cache_path,
+                )
+
+        if mel is None:
+            wav_path = self.data_dir / "wavs" / f"{utt_id}.wav"
+            waveform = load_audio(wav_path, target_sr=self.audio_cfg.sample_rate)
+            with torch.no_grad():
+                mel = self.extractor(waveform)
+                mel = self.extractor.normalize(mel)
+            if mel.dim() == 3:
+                mel = mel.squeeze(0)
+            mel = mel.to(torch.float32)
+
+        if mel.shape[-1] > self.max_mel_len:
+            mel = mel[:, : self.max_mel_len]
+
+        text_ids = torch.tensor(self.encoded_texts[idx], dtype=torch.long)
+        return {
+            "text_ids": text_ids,
+            "mel": mel,
+            "text": text,
+        }
+
+
+class SyntheticTTSDataset(Dataset):
+    """Deterministic synthetic dataset for CPU smoke tests and unit tests."""
+
+    def __init__(
+        self,
+        num_samples: int = 64,
+        vocab_size: int = 128,
+        n_mels: int = 100,
+        seed: int = 42,
+        min_text_len: int = 12,
+        max_text_len: int = 30,
+        min_mel_len: int = 40,
+        max_mel_len: int = 120,
+    ) -> None:
+        self.num_samples = num_samples
+        self.vocab_size = vocab_size
+        self.n_mels = n_mels
+        self.seed = seed
+        self.min_text_len = min_text_len
+        self.max_text_len = max_text_len
+        self.min_mel_len = min_mel_len
+        self.max_mel_len = max_mel_len
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        gen = torch.Generator()
+        gen.manual_seed(self.seed + idx)
+
+        text_len = int(
+            torch.randint(self.min_text_len, self.max_text_len + 1, (1,), generator=gen)
+        )
+        # Avoid special ids 0..4 for text tokens.
+        low = min(5, self.vocab_size - 1)
+        text_ids = torch.randint(
+            low, self.vocab_size, (text_len,), dtype=torch.long, generator=gen
+        )
+
+        mel_len = int(
+            torch.randint(self.min_mel_len, self.max_mel_len + 1, (1,), generator=gen)
+        )
+        mel_len = max(mel_len, text_len + 1)
+
+        # Smooth deterministic synthetic mel: sums of low-frequency sinusoids.
+        t = torch.linspace(0.0, 1.0, mel_len)
+        base = torch.zeros(self.n_mels, mel_len)
+        freqs = torch.rand(self.n_mels, 1, generator=gen) * 4.0 + 1.0
+        phases = torch.rand(self.n_mels, 1, generator=gen) * 2.0 * math.pi
+        amps = torch.rand(self.n_mels, 1, generator=gen)
+        base = amps * torch.sin(2.0 * math.pi * freqs * t.unsqueeze(0) + phases)
+        # Add slow frequency-dependent trend for spectral smoothness.
+        trend = torch.linspace(-0.5, 0.5, self.n_mels).unsqueeze(1)
+        mel = (base + trend).to(torch.float32)
+
+        return {
+            "text_ids": text_ids,
+            "mel": mel,
+            "text": f"synthetic sample {idx}",
+        }
+
+
+def tts_collate_fn(batch: list[dict]) -> dict[str, torch.Tensor]:
+    if not batch:
+        raise ValueError("tts_collate_fn received an empty batch")
+
+    batch_size = len(batch)
+    text_lengths = torch.tensor(
+        [int(item["text_ids"].shape[0]) for item in batch], dtype=torch.long
+    )
+    mel_lengths = torch.tensor(
+        [int(item["mel"].shape[-1]) for item in batch], dtype=torch.long
+    )
+
+    max_text_len = int(text_lengths.max().item())
+    text_ids = torch.zeros(batch_size, max_text_len, dtype=torch.long)
+    for i, item in enumerate(batch):
+        ids = item["text_ids"]
+        text_ids[i, : ids.shape[0]] = ids.to(torch.long)
+
+    n_mels = int(batch[0]["mel"].shape[0])
+    max_mel_len = int(mel_lengths.max().item())
+    mel = torch.zeros(batch_size, n_mels, max_mel_len, dtype=torch.float32)
+    for i, item in enumerate(batch):
+        m = item["mel"]
+        mel[i, :, : m.shape[-1]] = m.to(torch.float32)
+
+    return {
+        "text_ids": text_ids,
+        "text_lengths": text_lengths,
+        "mel": mel,
+        "mel_lengths": mel_lengths,
+    }
