@@ -21,7 +21,7 @@ if str(_SRC) not in sys.path:
 import numpy as np
 import soundfile as sf
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from matcha_dit.config import (
     AudioConfig,
@@ -79,6 +79,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-interval", type=int, default=1000)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--val-split", type=float, default=0.0,
+        help="Fraction of dataset held out for validation (e.g. 0.05)",
+    )
+    parser.add_argument(
+        "--early-stop-patience", type=int, default=0,
+        help=(
+            "Stop training if val_loss does not improve for this many "
+            "eval_interval checks (0 disables early stopping)"
+        ),
+    )
     parser.add_argument(
         "--ema-decay", type=float, default=0.999,
         help="Decay factor for exponential moving average of model weights",
@@ -172,6 +183,26 @@ def _scalar(losses: dict[str, Any], key: str) -> float:
         return 0.0
 
 
+def _checkpoint_payload(
+    step: int,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    config: ExperimentConfig,
+    ema_model: torch.nn.Module | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "step": int(step),
+        "config": asdict(config),
+    }
+    if ema_model is not None:
+        payload["ema_model"] = ema_model.state_dict()
+    return payload
+
+
 def _save_checkpoint(
     output_dir: Path,
     step: int,
@@ -183,19 +214,61 @@ def _save_checkpoint(
 ) -> None:
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "scheduler": scheduler.state_dict(),
-        "step": int(step),
-        "config": asdict(config),
-    }
-    if ema_model is not None:
-        payload["ema_model"] = ema_model.state_dict()
+    payload = _checkpoint_payload(
+        step, model, optimizer, scheduler, config, ema_model=ema_model
+    )
     step_path = ckpt_dir / f"step_{step}.pt"
     latest_path = ckpt_dir / "latest.pt"
     torch.save(payload, step_path)
     shutil.copyfile(step_path, latest_path)
+
+
+def _evaluate_val_loss(
+    model: torch.nn.Module,
+    val_loader: DataLoader,
+    device: torch.device,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+) -> dict[str, float]:
+    was_training = model.training
+    model.eval()
+    totals = {"loss": 0.0, "diff_loss": 0.0, "prior_loss": 0.0, "dur_loss": 0.0}
+    total_batches = 0
+    try:
+        with torch.no_grad():
+            # Fork the RNG and reset the seed so diff_loss timestep/noise
+            # sampling is deterministic across validation evaluations.
+            fork_devices = [device] if device.type == "cuda" else None
+            with torch.random.fork_rng(devices=fork_devices):
+                torch.manual_seed(0)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed_all(0)
+                for batch in val_loader:
+                    text_ids = batch["text_ids"].to(device, non_blocking=True)
+                    text_lengths = batch["text_lengths"].to(device, non_blocking=True)
+                    mel = batch["mel"].to(device, non_blocking=True)
+                    mel_lengths = batch["mel_lengths"].to(device, non_blocking=True)
+                    batch_size = int(text_ids.shape[0])
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=amp_dtype)
+                        if amp_enabled
+                        else nullcontext()
+                    )
+                    with amp_ctx:
+                        losses = model.compute_loss(
+                            text_ids=text_ids,
+                            text_lengths=text_lengths,
+                            mel=mel,
+                            mel_lengths=mel_lengths,
+                        )
+                    for key in totals:
+                        totals[key] += _scalar(losses, key) * batch_size
+                    total_batches += batch_size
+        if total_batches > 0:
+            return {key: value / total_batches for key, value in totals.items()}
+        return totals
+    finally:
+        model.train(was_training)
 
 
 def _extract_mel(out: dict[str, Any]) -> torch.Tensor:
@@ -364,8 +437,27 @@ def main(argv: list[str] | None = None) -> None:
     if len(dataset) == 0:
         raise RuntimeError("Dataset is empty; check --data-dir or use --synthetic")
 
+    val_loader: DataLoader | None = None
+    train_dataset = dataset
+    if args.val_split > 0.0 and len(dataset) >= 10:
+        generator = torch.Generator().manual_seed(args.seed)
+        perm = torch.randperm(len(dataset), generator=generator)
+        n_val = max(1, int(len(dataset) * args.val_split))
+        n_val = min(n_val, len(dataset) - 1)
+        val_indices = perm[:n_val].tolist()
+        train_indices = perm[n_val:].tolist()
+        train_dataset = Subset(dataset, train_indices)
+        val_subset = Subset(dataset, val_indices)
+        val_loader = DataLoader(
+            val_subset,
+            batch_size=min(args.batch_size, len(val_subset)),
+            shuffle=False,
+            collate_fn=tts_collate_fn,
+            num_workers=0,
+        )
+
     loader = DataLoader(
-        dataset,
+        train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
@@ -439,6 +531,8 @@ def main(argv: list[str] | None = None) -> None:
     data_iter = iter(loader)
     last_log_step = start_step
     last_log_time = time.perf_counter()
+    best_val_loss = float("inf")
+    no_improve_count = 0
 
     for step in range(start_step + 1, args.max_steps + 1):
         try:
@@ -543,6 +637,51 @@ def main(argv: list[str] | None = None) -> None:
                         flush=True,
                     )
                     eval_vocoder_enabled = False
+
+        if val_loader is not None and (
+            (args.eval_interval > 0 and step % args.eval_interval == 0)
+            or step == args.max_steps
+        ):
+            val_metrics = _evaluate_val_loss(
+                ema_model, val_loader, device, amp_enabled, amp_dtype
+            )
+            val_loss = val_metrics["loss"]
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                no_improve_count = 0
+                ckpt_dir = output_dir / "checkpoints"
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                payload = _checkpoint_payload(
+                    step, model, optimizer, scheduler, config,
+                    ema_model=ema_model,
+                )
+                torch.save(payload, ckpt_dir / "best.pt")
+            else:
+                no_improve_count += 1
+            print(
+                f"val step {step} | val_loss {val_loss:.4f} | "
+                f"val_diff {val_metrics['diff_loss']:.4f} | "
+                f"val_prior {val_metrics['prior_loss']:.4f} | "
+                f"val_dur {val_metrics['dur_loss']:.4f} | "
+                f"best {best_val_loss:.4f}",
+                flush=True,
+            )
+            if (
+                args.early_stop_patience > 0
+                and no_improve_count >= args.early_stop_patience
+            ):
+                print(
+                    f"Early stopping at step {step}: val_loss did not improve "
+                    f"for {no_improve_count} evaluations "
+                    f"(best {best_val_loss:.4f})",
+                    flush=True,
+                )
+                _save_checkpoint(
+                    output_dir, step, model, optimizer, scheduler, config,
+                    ema_model=ema_model,
+                )
+                print(f"Saved checkpoint at step {step}", flush=True)
+                break
 
         if args.save_interval > 0 and (
             step % args.save_interval == 0 or step == args.max_steps
