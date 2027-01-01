@@ -5,6 +5,7 @@ import torch
 from matcha_dit.audio import MelSpectrogramExtractor
 from matcha_dit.config import AudioConfig, ModelConfig
 from matcha_dit.dataset import SyntheticTTSDataset, tts_collate_fn
+from matcha_dit.diff_attn import DifferentialAttention1D
 from matcha_dit.dit import DiTVelocityEstimator
 from matcha_dit.mas import monotonic_align
 from matcha_dit.model import MatchaDiT
@@ -286,6 +287,63 @@ def test_matcha_dit_loss_and_backward() -> None:
     assert grads, "backward must populate at least some gradients"
     assert all(torch.isfinite(g).all() for g in grads)
     assert any(g.abs().sum().item() > 0 for g in grads)
+
+
+def test_differential_attention_and_backward() -> None:
+    torch.manual_seed(5)
+    b, t_len, dim, heads = 2, 6, 32, 4
+    attn = DifferentialAttention1D(dim, heads, layer_idx=0, dropout=0.0)
+
+    x = torch.randn(b, t_len, dim, requires_grad=True)
+    key_mask = torch.ones(b, 1, 1, t_len, dtype=torch.bool)
+    key_mask[0, ..., 4:] = False
+
+    out = attn(x, attn_mask=key_mask)
+    assert out.shape == x.shape
+    assert torch.isfinite(out).all()
+
+    # Masked padding keys must not affect valid query outputs.
+    x_alt = x.detach().clone()
+    x_alt[0, 4:] += 5.0
+    out_alt = attn(x_alt, attn_mask=key_mask)
+    assert torch.allclose(out[0, :4], out_alt[0, :4], atol=1e-5, rtol=1e-5)
+
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    for name in ("lambda_q1", "lambda_k1", "lambda_q2", "lambda_k2"):
+        param = getattr(attn, name)
+        assert param.grad is not None, f"{name} has no gradient"
+        assert torch.isfinite(param.grad).all(), f"{name} gradient is not finite"
+
+    # MatchaDiT must work with differential attention enabled and disabled.
+    dataset = SyntheticTTSDataset(
+        num_samples=4,
+        vocab_size=64,
+        n_mels=32,
+        seed=11,
+        min_text_len=6,
+        max_text_len=10,
+        min_mel_len=16,
+        max_mel_len=28,
+    )
+    batch = tts_collate_fn([dataset[0], dataset[1]])
+    for use_diff_attn in (True, False):
+        torch.manual_seed(6)
+        cfg = _tiny_model_config(vocab_size=64, n_mels=32)
+        cfg.use_diff_attn = use_diff_attn
+        model = MatchaDiT(cfg)
+        model.train()
+        losses = model.compute_loss(
+            text_ids=batch["text_ids"],
+            text_lengths=batch["text_lengths"],
+            mel=batch["mel"],
+            mel_lengths=batch["mel_lengths"],
+        )
+        assert torch.isfinite(losses["loss"]).all()
+        losses["loss"].backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        assert grads
+        assert all(torch.isfinite(g).all() for g in grads)
 
 
 def test_matcha_dit_synthesize_euler_and_midpoint() -> None:

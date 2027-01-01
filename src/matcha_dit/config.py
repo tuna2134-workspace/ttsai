@@ -39,6 +39,7 @@ class ModelConfig:
     sigma_min: float = 1e-4
     cfg_drop_prob: float = 0.1
     language: str = "en"
+    use_diff_attn: bool = True
 
 
 @dataclass
@@ -72,6 +73,8 @@ class ExperimentConfig:
     @classmethod
     def load_json(cls, path: str | Path) -> ExperimentConfig:
         data: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
+        if "use_diff_attn" not in data["model"]:
+            data["model"]["use_diff_attn"] = False
         return cls(
             audio=AudioConfig(**data["audio"]),
             model=ModelConfig(**data["model"]),

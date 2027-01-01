@@ -53,9 +53,12 @@ def _config_from_raw(raw: Any) -> ExperimentConfig | None:
         return raw
     if isinstance(raw, dict):
         try:
+            model_raw = raw.get("model", {})
+            if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
+                model_raw = {**model_raw, "use_diff_attn": False}
             return ExperimentConfig(
                 audio=AudioConfig(**raw.get("audio", {})),
-                model=ModelConfig(**raw.get("model", {})),
+                model=ModelConfig(**model_raw),
                 train=TrainConfig(**raw.get("train", {})),
             )
         except TypeError:

@@ -101,6 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dit-layers", type=int, default=None)
     parser.add_argument("--dit-dim", type=int, default=None)
     parser.add_argument("--encoder-layers", type=int, default=None)
+    parser.add_argument(
+        "--no-diff-attn", action="store_true",
+        help="Disable Differential Attention and use standard RoPE attention",
+    )
     parser.add_argument("--mel-mean", type=float, default=None)
     parser.add_argument("--mel-std", type=float, default=None)
     parser.add_argument(
@@ -131,6 +135,8 @@ def _apply_model_overrides(cfg: ModelConfig, args: argparse.Namespace) -> None:
                 break
     if args.encoder_layers is not None:
         cfg.encoder_layers = int(args.encoder_layers)
+    if getattr(args, "no_diff_attn", False):
+        cfg.use_diff_attn = False
 
 
 def _config_from_checkpoint(raw: Any) -> ExperimentConfig | None:
@@ -138,9 +144,12 @@ def _config_from_checkpoint(raw: Any) -> ExperimentConfig | None:
         return raw
     if isinstance(raw, dict):
         try:
+            model_raw = raw.get("model", {})
+            if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
+                model_raw = {**model_raw, "use_diff_attn": False}
             return ExperimentConfig(
                 audio=AudioConfig(**raw.get("audio", {})),
-                model=ModelConfig(**raw.get("model", {})),
+                model=ModelConfig(**model_raw),
                 train=TrainConfig(**raw.get("train", {})),
             )
         except TypeError:

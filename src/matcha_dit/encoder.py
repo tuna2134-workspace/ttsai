@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import ModelConfig
+from .diff_attn import DifferentialAttention1D
 
 
 def sequence_mask(
@@ -193,13 +194,22 @@ class _RoPEAttention(nn.Module):
 
 
 class _TransformerBlock(nn.Module):
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, layer_idx: int = 0) -> None:
         super().__init__()
         dim = cfg.encoder_dim
+        self.use_diff_attn = cfg.use_diff_attn
         self.norm1 = nn.LayerNorm(dim)
-        self.attn = _RoPEAttention(
-            dim, cfg.encoder_heads, cfg.encoder_dropout
-        )
+        if cfg.use_diff_attn:
+            self.attn = DifferentialAttention1D(
+                dim,
+                cfg.encoder_heads,
+                layer_idx=layer_idx,
+                dropout=cfg.encoder_dropout,
+            )
+        else:
+            self.attn = _RoPEAttention(
+                dim, cfg.encoder_heads, cfg.encoder_dropout
+            )
         self.attn_dropout = nn.Dropout(cfg.encoder_dropout)
         self.norm2 = nn.LayerNorm(dim)
         self.ffn = nn.Sequential(
@@ -218,7 +228,10 @@ class _TransformerBlock(nn.Module):
     ) -> torch.Tensor:
         # token_mask: [B, T, 1] float
         h = self.norm1(x)
-        h = self.attn(h, key_mask, token_mask)
+        if self.use_diff_attn:
+            h = self.attn(h, attn_mask=key_mask) * token_mask
+        else:
+            h = self.attn(h, key_mask, token_mask)
         h = self.attn_dropout(h)
         x = (x + h) * token_mask
         h = self.norm2(x)
@@ -239,7 +252,10 @@ class TextEncoder(nn.Module):
             cfg.encoder_dim, kernel_size=5, dropout=cfg.encoder_dropout
         )
         self.blocks = nn.ModuleList(
-            [_TransformerBlock(cfg) for _ in range(cfg.encoder_layers)]
+            [
+                _TransformerBlock(cfg, layer_idx=layer_idx)
+                for layer_idx in range(cfg.encoder_layers)
+            ]
         )
         self.final_norm = nn.LayerNorm(cfg.encoder_dim)
         self.proj_m = nn.Conv1d(cfg.encoder_dim, cfg.n_mels, 1)

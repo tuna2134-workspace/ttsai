@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .config import ModelConfig
+from .diff_attn import DifferentialAttention1D
 
 
 class SinusoidalTimeEmbedding(nn.Module):
@@ -100,6 +101,8 @@ class DiTBlock(nn.Module):
         num_heads: int,
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
+        layer_idx: int = 0,
+        use_diff_attn: bool = True,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -107,6 +110,7 @@ class DiTBlock(nn.Module):
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
+        self.use_diff_attn = use_diff_attn
 
         self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
@@ -117,10 +121,15 @@ class DiTBlock(nn.Module):
         nn.init.zeros_(self.adaLN_modulation[-1].weight)
         nn.init.zeros_(self.adaLN_modulation[-1].bias)
 
-        self.qkv = nn.Linear(dim, 3 * dim)
-        self.proj = nn.Linear(dim, dim)
+        if use_diff_attn:
+            self.diff_attn = DifferentialAttention1D(
+                dim, num_heads, layer_idx=layer_idx, dropout=dropout
+            )
+        else:
+            self.qkv = nn.Linear(dim, 3 * dim)
+            self.proj = nn.Linear(dim, dim)
+            self.rotary = RotaryEmbedding1D(self.head_dim)
         self.attn_dropout = nn.Dropout(dropout)
-        self.rotary = RotaryEmbedding1D(self.head_dim)
 
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(
@@ -142,15 +151,6 @@ class DiTBlock(nn.Module):
 
         # Attention with adaLN modulation.
         h = modulate(self.norm1(x), shift_msa, scale_msa)
-        qkv = self.qkv(h).reshape(b, t, 3, self.num_heads, self.head_dim)
-        q, k, v = qkv.unbind(dim=2)
-        q = q.transpose(1, 2)  # [B, H, T, D]
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        cos, sin = self.rotary(t, device=x.device, dtype=q.dtype)
-        q, k = apply_rope(q, k, cos, sin)
-
         attn_mask = None
         if key_mask is not None:
             if key_mask.dim() == 3:  # [B, 1, T]
@@ -159,15 +159,27 @@ class DiTBlock(nn.Module):
             # Boolean SDPA mask: True means the key may be attended to.
             attn_mask = key_mask[:, None, None, :]
 
-        attn_out = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_mask,
-            dropout_p=self.attn_dropout.p if self.training else 0.0,
-        )
-        attn_out = attn_out.transpose(1, 2).reshape(b, t, self.dim)
-        attn_out = self.proj(attn_out)
+        if self.use_diff_attn:
+            attn_out = self.diff_attn(h, attn_mask=attn_mask)
+        else:
+            qkv = self.qkv(h).reshape(b, t, 3, self.num_heads, self.head_dim)
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)  # [B, H, T, D]
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+
+            cos, sin = self.rotary(t, device=x.device, dtype=q.dtype)
+            q, k = apply_rope(q, k, cos, sin)
+
+            attn_out = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+            )
+            attn_out = attn_out.transpose(1, 2).reshape(b, t, self.dim)
+            attn_out = self.proj(attn_out)
         x = x + gate_msa.unsqueeze(1) * self.attn_dropout(attn_out)
 
         # MLP with adaLN modulation.
@@ -228,8 +240,10 @@ class DiTVelocityEstimator(nn.Module):
                     num_heads=cfg.dit_heads,
                     mlp_ratio=cfg.dit_mlp_ratio,
                     dropout=cfg.dit_dropout,
+                    layer_idx=layer_idx,
+                    use_diff_attn=cfg.use_diff_attn,
                 )
-                for _ in range(cfg.dit_layers)
+                for layer_idx in range(cfg.dit_layers)
             ]
         )
         self.final_layer = FinalDiTLayer(cfg.dit_dim, cfg.n_mels)
