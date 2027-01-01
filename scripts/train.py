@@ -626,10 +626,20 @@ def main(argv: list[str] | None = None) -> None:
                 stepped = False
         else:
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            stepped = True
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), train_cfg.grad_clip
+            )
+            if torch.isfinite(grad_norm):
+                optimizer.step()
+                scheduler.step()
+                stepped = True
+            else:
+                print(
+                    f"Warning: non-finite grad_norm at step {step}; skipping optimizer step.",
+                    flush=True,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                stepped = False
 
         if stepped:
             ema_decay = min(args.ema_decay, (1.0 + step) / (10.0 + step))

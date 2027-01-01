@@ -179,6 +179,7 @@ def train_jsut_diffdit_bert(
     patience: int = 5,
     run_name: str = "jsut_diffdit_bert",
     reset_scheduler: bool = False,
+    resume_from: str = "latest.pt",
 ):
     for path in ("/root/ttsai/src", "/root/ttsai/scripts"):
         if path not in sys.path:
@@ -292,6 +293,7 @@ def train_jsut_diffdit_bert(
     # 4. Train.
     output_dir.mkdir(parents=True, exist_ok=True)
     latest_path = output_dir / "checkpoints" / "latest.pt"
+    resume_path = output_dir / "checkpoints" / resume_from
     train_args = [
         "--dataset", "jsut",
         "--lang", "ja",
@@ -314,9 +316,9 @@ def train_jsut_diffdit_bert(
         "--save-interval", "2000",
         "--eval-vocoder",
     ]
-    if latest_path.exists():
-        print(f"Resuming from {latest_path}", flush=True)
-        train_args.extend(["--resume", str(latest_path)])
+    if resume_path.exists():
+        print(f"Resuming from {resume_path}", flush=True)
+        train_args.extend(["--resume", str(resume_path)])
         if reset_scheduler:
             train_args.append("--reset-scheduler")
 
@@ -377,6 +379,7 @@ def main(
     patience: int = 5,
     run_name: str = "jsut_diffdit_bert",
     reset_scheduler: bool = False,
+    resume_from: str = "latest.pt",
 ):
     result = train_jsut_diffdit_bert.remote(
         max_steps=max_steps,
@@ -386,6 +389,7 @@ def main(
         patience=patience,
         run_name=run_name,
         reset_scheduler=reset_scheduler,
+        resume_from=resume_from,
     )
     print(result)
     return result
