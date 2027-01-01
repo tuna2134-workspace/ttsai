@@ -169,7 +169,7 @@ def _count_pt_files(path: Path) -> int:
     image=image,
     gpu="L4",
     volumes={"/vol": vol},
-    timeout=60 * 60 * 3,
+    timeout=60 * 60 * 6,
 )
 def train_jsut_diffdit_bert(
     max_steps: int = 20000,
