@@ -50,7 +50,9 @@ def _load_jsut_items(
 ) -> list[tuple[str, str, Path]]:
     data_path = Path(data_dir)
 
-    if subsets is None:
+    if (data_path / "transcript_utf8.txt").exists() and (data_path / "wav").is_dir():
+        subset_dirs = [data_path]
+    elif subsets is None:
         subset_dirs = [
             path
             for path in sorted(data_path.iterdir())
@@ -152,6 +154,7 @@ def precompute_jsut_mels(
     device: str | torch.device = "cpu",
     subsets: tuple[str, ...] | None = None,
     max_samples: int | None = None,
+    use_cfg_stats: bool = False,
 ) -> tuple[float, float]:
     """Precompute normalized float16 JSUT mel caches and return (mean, std)."""
     data_path = Path(data_dir)
@@ -185,7 +188,10 @@ def precompute_jsut_mels(
             total_sq_sum += float((values * values).sum().item())
             total_count += values.numel()
 
-    if total_count == 0:
+    if use_cfg_stats:
+        mean = float(audio_cfg.mel_mean)
+        std = float(audio_cfg.mel_std)
+    elif total_count == 0:
         mean = float(audio_cfg.mel_mean)
         std = float(audio_cfg.mel_std)
     else:
