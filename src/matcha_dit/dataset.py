@@ -10,7 +10,7 @@ from torch.utils.data import Dataset
 
 from .audio import MelSpectrogramExtractor, load_audio
 from .config import AudioConfig
-from .text import EnglishTokenizer
+from .text import EnglishTokenizer, JapaneseTokenizer
 
 
 def _load_ljspeech_items(
@@ -37,6 +37,50 @@ def _load_ljspeech_items(
             if not (wavs_dir / f"{utt_id}.wav").exists():
                 continue
             items.append((utt_id, text))
+
+    if max_samples is not None:
+        items = items[:max_samples]
+    return items
+
+
+def _load_jsut_items(
+    data_dir: Path,
+    subsets: tuple[str, ...] | None = None,
+    max_samples: int | None = None,
+) -> list[tuple[str, str, Path]]:
+    data_path = Path(data_dir)
+
+    if subsets is None:
+        subset_dirs = [
+            path
+            for path in sorted(data_path.iterdir())
+            if path.is_dir()
+            and (path / "transcript_utf8.txt").exists()
+            and (path / "wav").is_dir()
+        ]
+    else:
+        subset_dirs = [data_path / subset for subset in subsets]
+
+    items: list[tuple[str, str, Path]] = []
+    for subset_dir in subset_dirs:
+        transcript_path = subset_dir / "transcript_utf8.txt"
+        if not transcript_path.exists():
+            continue
+        wavs_dir = subset_dir / "wav"
+        with transcript_path.open("r", encoding="utf-8-sig", newline="") as f:
+            for line in f:
+                line = line.strip()
+                if not line or ":" not in line:
+                    continue
+                utt_id, text = line.split(":", 1)
+                utt_id = utt_id.strip()
+                text = text.strip()
+                if not utt_id:
+                    continue
+                wav_path = wavs_dir / f"{utt_id}.wav"
+                if not wav_path.exists():
+                    continue
+                items.append((utt_id, text, wav_path))
 
     if max_samples is not None:
         items = items[:max_samples]
@@ -92,6 +136,66 @@ def precompute_ljspeech_mels(
             std = 1e-5
 
     for (utt_id, _), mel_f16 in zip(items, raw_mels):
+        normalized = (mel_f16.to(torch.float32) - mean) / std
+        torch.save(
+            normalized.to(torch.float16),
+            cache_path / f"{utt_id}.pt",
+        )
+
+    return float(mean), float(std)
+
+
+def precompute_jsut_mels(
+    data_dir: str | Path,
+    cache_dir: str | Path,
+    audio_cfg: AudioConfig,
+    device: str | torch.device = "cpu",
+    subsets: tuple[str, ...] | None = None,
+    max_samples: int | None = None,
+) -> tuple[float, float]:
+    """Precompute normalized float16 JSUT mel caches and return (mean, std)."""
+    data_path = Path(data_dir)
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+
+    items = _load_jsut_items(
+        data_path, subsets=subsets, max_samples=max_samples
+    )
+
+    dev = torch.device(device)
+    if dev.type == "cpu" and torch.cuda.is_available():
+        dev = torch.device("cuda")
+    extractor = MelSpectrogramExtractor(audio_cfg).to(dev).eval()
+
+    raw_mels: list[torch.Tensor] = []
+    total_sum = 0.0
+    total_sq_sum = 0.0
+    total_count = 0
+    with torch.no_grad():
+        for _, _, wav_path in items:
+            waveform = load_audio(wav_path, target_sr=audio_cfg.sample_rate)
+            waveform = waveform.to(dev)
+            mel = extractor(waveform)
+            if mel.dim() == 3:
+                mel = mel.squeeze(0)
+            mel = mel.detach().to(torch.float32).cpu()
+            raw_mels.append(mel.to(torch.float16))
+            values = mel.to(torch.float64)
+            total_sum += float(values.sum().item())
+            total_sq_sum += float((values * values).sum().item())
+            total_count += values.numel()
+
+    if total_count == 0:
+        mean = float(audio_cfg.mel_mean)
+        std = float(audio_cfg.mel_std)
+    else:
+        mean = total_sum / total_count
+        variance = max(total_sq_sum / total_count - mean * mean, 0.0)
+        std = math.sqrt(variance)
+        if std < 1e-5:
+            std = 1e-5
+
+    for (utt_id, _, _), mel_f16 in zip(items, raw_mels):
         normalized = (mel_f16.to(torch.float32) - mean) / std
         torch.save(
             normalized.to(torch.float16),
@@ -167,6 +271,91 @@ class LJSpeechDataset(Dataset):
 
         if mel is None:
             wav_path = self.data_dir / "wavs" / f"{utt_id}.wav"
+            waveform = load_audio(wav_path, target_sr=self.audio_cfg.sample_rate)
+            with torch.no_grad():
+                mel = self.extractor(waveform)
+                mel = self.extractor.normalize(mel)
+            if mel.dim() == 3:
+                mel = mel.squeeze(0)
+            mel = mel.to(torch.float32)
+
+        if mel.shape[-1] > self.max_mel_len:
+            mel = mel[:, : self.max_mel_len]
+
+        text_ids = torch.tensor(self.encoded_texts[idx], dtype=torch.long)
+        return {
+            "text_ids": text_ids,
+            "mel": mel,
+            "text": text,
+        }
+
+
+class JSUTDataset(Dataset):
+    """JSUT dataset reading transcript_utf8.txt and wav/{id}.wav files."""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        audio_cfg: AudioConfig,
+        tokenizer: JapaneseTokenizer,
+        max_mel_len: int = 1000,
+        max_samples: int | None = None,
+        add_blank: bool = True,
+        cache_dir: str | Path | None = None,
+        subsets: tuple[str, ...] | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.audio_cfg = audio_cfg
+        self.tokenizer = tokenizer
+        self.max_mel_len = max_mel_len
+        self.add_blank = add_blank
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.subsets = subsets
+
+        self.extractor = MelSpectrogramExtractor(audio_cfg)
+
+        items = _load_jsut_items(
+            self.data_dir, subsets=subsets, max_samples=max_samples
+        )
+        self.items = items
+        # Pre-encode text once to avoid repeated G2P overhead in DataLoader workers.
+        self.encoded_texts: list[list[int]] = [
+            self.tokenizer.encode(text, add_blank=self.add_blank)
+            for _, text, _ in self.items
+        ]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        utt_id, text, wav_path = self.items[idx]
+        mel: torch.Tensor | None = None
+
+        if self.cache_dir is not None:
+            cache_path = self.cache_dir / f"{utt_id}.pt"
+            if cache_path.exists():
+                mel = torch.load(cache_path, map_location="cpu", weights_only=True)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+            else:
+                waveform = load_audio(
+                    wav_path, target_sr=self.audio_cfg.sample_rate
+                )
+                with torch.no_grad():
+                    mel = self.extractor(waveform)
+                    mel = self.extractor.normalize(mel)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+                torch.save(
+                    mel.to(torch.float16).cpu(),
+                    cache_path,
+                )
+
+        if mel is None:
             waveform = load_audio(wav_path, target_sr=self.audio_cfg.sample_rate)
             with torch.no_grad():
                 mel = self.extractor(waveform)

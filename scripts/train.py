@@ -30,12 +30,13 @@ from matcha_dit.config import (
     TrainConfig,
 )
 from matcha_dit.dataset import (
+    JSUTDataset,
     LJSpeechDataset,
     SyntheticTTSDataset,
     tts_collate_fn,
 )
 from matcha_dit.model import MatchaDiT
-from matcha_dit.text import EnglishTokenizer
+from matcha_dit.text import create_tokenizer
 from matcha_dit.vocoder import VocosVocoder
 
 
@@ -43,7 +44,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train Matcha-DiT TTS model")
     parser.add_argument(
         "--data-dir", type=str, default="data/LJSpeech-1.1",
-        help="Directory containing LJSpeech metadata.csv and wavs/",
+        help="Directory containing LJSpeech metadata.csv and wavs/ or JSUT subsets",
+    )
+    parser.add_argument(
+        "--dataset", type=str, choices=["ljspeech", "jsut"], default="ljspeech",
+        help="Dataset format to train on",
+    )
+    parser.add_argument(
+        "--lang", type=str, choices=["en", "ja"], default=None,
+        help="Text frontend language (defaults to ja for jsut, en otherwise)",
     )
     parser.add_argument(
         "--output-dir", type=str, default="outputs",
@@ -230,14 +239,18 @@ def _trim_mel(mel: torch.Tensor, mel_lengths: Any) -> torch.Tensor:
 def _generate_eval_sample(
     model: MatchaDiT,
     vocoder: VocosVocoder,
-    tokenizer: EnglishTokenizer,
+    tokenizer: Any,
     device: torch.device,
     sample_rate: int,
     step: int,
     output_dir: Path,
     cfg_drop_scale: float = 1.5,
+    language: str = "en",
 ) -> None:
-    sample_text = "The quick brown fox jumps over the lazy dog."
+    if language == "ja":
+        sample_text = "水をマレーシアから買わなくてはならないのです。"
+    else:
+        sample_text = "The quick brown fox jumps over the lazy dog."
     ids = tokenizer.encode(sample_text, add_blank=True)
     text_ids = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
     text_lengths = torch.tensor([len(ids)], dtype=torch.long, device=device)
@@ -281,7 +294,10 @@ def main(argv: list[str] | None = None) -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = EnglishTokenizer()
+    lang = args.lang
+    if lang is None:
+        lang = "ja" if args.dataset == "jsut" else "en"
+    tokenizer = create_tokenizer(lang)
 
     audio_cfg = AudioConfig()
     if args.mel_mean is not None:
@@ -289,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.mel_std is not None:
         audio_cfg.mel_std = float(args.mel_std)
     model_cfg = ModelConfig(vocab_size=tokenizer.vocab_size)
+    model_cfg.language = lang
     _apply_model_overrides(model_cfg, args)
 
     train_cfg = TrainConfig(
@@ -314,6 +331,7 @@ def main(argv: list[str] | None = None) -> None:
             model_cfg = resume_cfg.model
             _apply_model_overrides(model_cfg, args)
         model_cfg.vocab_size = tokenizer.vocab_size
+        model_cfg.language = lang
 
     config = ExperimentConfig(audio=audio_cfg, model=model_cfg, train=train_cfg)
     config.save_json(output_dir / "config.json")
@@ -324,6 +342,15 @@ def main(argv: list[str] | None = None) -> None:
             vocab_size=model_cfg.vocab_size,
             n_mels=audio_cfg.n_mels,
             seed=args.seed,
+        )
+    elif args.dataset == "jsut":
+        dataset = JSUTDataset(
+            data_dir=args.data_dir,
+            audio_cfg=audio_cfg,
+            tokenizer=tokenizer,
+            max_mel_len=train_cfg.max_mel_len,
+            max_samples=args.max_samples,
+            cache_dir=args.cache_dir,
         )
     else:
         dataset = LJSpeechDataset(
@@ -506,6 +533,7 @@ def main(argv: list[str] | None = None) -> None:
                         audio_cfg.sample_rate,
                         step,
                         output_dir,
+                        language=lang,
                     )
                     print(f"Saved evaluation sample for step {step}", flush=True)
                 except Exception as exc:  # pragma: no cover - depends on optional download

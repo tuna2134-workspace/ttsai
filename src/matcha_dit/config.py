@@ -38,6 +38,7 @@ class ModelConfig:
     dit_dropout: float = 0.1
     sigma_min: float = 1e-4
     cfg_drop_prob: float = 0.1
+    language: str = "en"
 
 
 @dataclass

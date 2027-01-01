@@ -8,7 +8,13 @@ from matcha_dit.dataset import SyntheticTTSDataset, tts_collate_fn
 from matcha_dit.dit import DiTVelocityEstimator
 from matcha_dit.mas import monotonic_align
 from matcha_dit.model import MatchaDiT
-from matcha_dit.text import EnglishTokenizer
+from matcha_dit.text import (
+    JA_SYMBOLS,
+    EnglishTokenizer,
+    JapaneseTokenizer,
+    create_tokenizer,
+    pp_symbols,
+)
 
 
 def _tiny_model_config(vocab_size: int = 64, n_mels: int = 32) -> ModelConfig:
@@ -67,6 +73,80 @@ def test_tokenizer_roundtrip_and_blanks() -> None:
     assert decoded.strip() != ""
     if not tok.use_phonemes:
         assert decoded == "hello world."
+
+
+def test_pp_symbols_and_japanese_tokenizer() -> None:
+    def label(
+        p3: str,
+        *,
+        a1: int = -50,
+        a2: int = -50,
+        a3: int = -50,
+        f1: int = -50,
+        e3: int = -50,
+    ) -> str:
+        return (
+            f"xx^xx-{p3}+{p3}=xx"
+            f"/A:{a1}+{a2}+{a3}"
+            f"/B:xx-xx_xx"
+            f"/C:xx_xx+xx"
+            f"/D:xx+xx_xx"
+            f"/E:xx_xx!{e3}_xx"
+            f"/F:{f1}_xx"
+            f"/G:5_5%0_0"
+            f"/H:xx_xx"
+            f"/I:xx-xx@xx+xx&xx-xx|xx+xx"
+            f"/J:xx_xx"
+            f"/K:xx+xx-xx+xx"
+        )
+
+    labels = [
+        label("sil", e3=2),  # beginning -> ^
+        label("I"),  # unvoiced vowel -> i
+        label("pau"),  # pause -> _
+        label("a", a3=1),  # accent phrase boundary -> #
+        label("k", a1=0, a2=1),  # pitch fall -> ]
+        label("u", a2=2),
+        label("o", a2=1),  # pitch rise -> [
+        label("n", a2=2),
+        label("sil", e3=2),  # end without question mark -> $
+    ]
+    symbols = pp_symbols(labels)
+    assert symbols == [
+        "^",
+        "i",
+        "_",
+        "a",
+        "#",
+        "k",
+        "]",
+        "u",
+        "o",
+        "[",
+        "n",
+        "$",
+    ]
+    for sym in ("^", "$", "_", "#", "[", "]"):
+        assert sym in symbols
+    assert "I" not in symbols  # dropped unvoiced vowel
+
+    kept = pp_symbols(labels, drop_unvoiced_vowels=False)
+    assert "I" in kept
+    assert "i" not in kept
+
+    question = pp_symbols([label("sil"), label("sil", e3=1)])
+    assert question == ["^", "?"]
+    assert "?" in question
+
+    ja_tok = create_tokenizer("ja")
+    assert isinstance(ja_tok, JapaneseTokenizer)
+    assert ja_tok.vocab_size == len(JA_SYMBOLS)
+    assert ja_tok.pad_id == 0
+    assert ja_tok.blank_id == 4
+    assert ja_tok.blank_id < ja_tok.vocab_size
+    assert ja_tok.id_to_symbol[ja_tok.blank_id] == "<blank>"
+    for sym in ("^", "$", "?", "_", "#", "[", "]"):
+        assert sym in ja_tok.symbol_to_id
 
 
 def test_mel_extractor_shape_and_norm() -> None:

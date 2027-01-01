@@ -202,3 +202,194 @@ class EnglishTokenizer:
         if self.use_phonemes and any(t in self._phoneme_to_id for t in tokens):
             return " ".join(tokens)
         return "".join(tokens)
+
+
+# ---------------------------------------------------------------------------
+# Japanese (pyopenjtalk) frontend, following ttslearn ch10 / Kurihara (2021).
+# ---------------------------------------------------------------------------
+
+JA_PROSODY: list[str] = ["^", "$", "?", "_", "#", "[", "]"]
+
+JA_PHONEMES: list[str] = [
+    "a",
+    "i",
+    "u",
+    "e",
+    "o",
+    "A",
+    "I",
+    "U",
+    "E",
+    "O",
+    "N",
+    "cl",
+    "pau",
+    "k",
+    "ky",
+    "kw",
+    "g",
+    "gy",
+    "gw",
+    "s",
+    "sh",
+    "z",
+    "j",
+    "t",
+    "ts",
+    "ty",
+    "ch",
+    "d",
+    "dy",
+    "n",
+    "ny",
+    "h",
+    "hy",
+    "f",
+    "b",
+    "by",
+    "p",
+    "py",
+    "m",
+    "my",
+    "y",
+    "r",
+    "ry",
+    "w",
+    "v",
+]
+
+JA_SYMBOLS: list[str] = SPECIAL_TOKENS + JA_PROSODY + JA_PHONEMES
+
+try:
+    import pyopenjtalk
+except Exception:  # pragma: no cover - optional dependency
+    pyopenjtalk = None
+
+
+def numeric_feature_by_regex(regex: str, s: str) -> int:
+    """Return the first captured integer in ``s`` matching ``regex``, or -50."""
+    match = re.search(regex, s)
+    if match is None:
+        return -50
+    return int(match.group(1))
+
+
+def pp_symbols(
+    labels: list[str], drop_unvoiced_vowels: bool = True
+) -> list[str]:
+    """Convert full-context labels into a phoneme/prosody symbol sequence."""
+    pp: list[str] = []
+    n_labels = len(labels)
+
+    for n in range(n_labels):
+        lab_curr = labels[n]
+
+        # Extract phoneme identity p3.
+        p3 = re.search(r"\-(.*?)\+", lab_curr).group(1)
+
+        if drop_unvoiced_vowels and p3 in "AEIOU":
+            p3 = p3.lower()
+
+        if p3 == "sil":
+            if n == 0:
+                pp.append("^")
+            elif n == n_labels - 1:
+                e3 = numeric_feature_by_regex(r"!(\d+)_", lab_curr)
+                pp.append("?" if e3 == 1 else "$")
+            continue
+        elif p3 == "pau":
+            pp.append("_")
+            continue
+        else:
+            pp.append(p3)
+
+        # Prosodic features.
+        a1 = numeric_feature_by_regex(r"/A:([0-9\-]+)\+", lab_curr)
+        a2 = numeric_feature_by_regex(r"\+(\d+)\+", lab_curr)
+        a3 = numeric_feature_by_regex(r"\+(\d+)/", lab_curr)
+        f1 = numeric_feature_by_regex(r"/F:(\d+)_", lab_curr)
+
+        a2_next = (
+            numeric_feature_by_regex(r"\+(\d+)\+", labels[n + 1])
+            if n + 1 < n_labels
+            else -50
+        )
+
+        # Accent phrase boundary.
+        if a3 == 1 and a2_next == 1 and p3 in "aeiouAEIOUNcl":
+            pp.append("#")
+        # Pitch fall.
+        elif a1 == 0 and a2_next == a2 + 1 and a2 != f1:
+            pp.append("]")
+        # Pitch rise.
+        elif a2 == 1 and a2_next == 2:
+            pp.append("[")
+
+    return pp
+
+
+class JapaneseTokenizer:
+    """Japanese tokenizer using pyopenjtalk full-context labels."""
+
+    def __init__(self, drop_unvoiced_vowels: bool = True) -> None:
+        self.symbol_to_id: dict[str, int] = {
+            sym: idx for idx, sym in enumerate(JA_SYMBOLS)
+        }
+        self.id_to_symbol: dict[int, str] = {
+            idx: sym for idx, sym in enumerate(JA_SYMBOLS)
+        }
+        self.pad_id: int = self.symbol_to_id["<pad>"]
+        self.unk_id: int = self.symbol_to_id["<unk>"]
+        self.bos_id: int = self.symbol_to_id["<bos>"]
+        self.eos_id: int = self.symbol_to_id["<eos>"]
+        self.blank_id: int = self.symbol_to_id["<blank>"]
+        self.drop_unvoiced_vowels: bool = bool(drop_unvoiced_vowels)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(JA_SYMBOLS)
+
+    def _symbols_to_ids(self, symbols: list[str]) -> list[int]:
+        return [
+            self.symbol_to_id.get(sym, self.unk_id) for sym in symbols
+        ]
+
+    def encode(self, text: str, add_blank: bool = True) -> list[int]:
+        module = pyopenjtalk
+        if module is None:
+            import pyopenjtalk as module
+        labels = module.extract_fullcontext(text)
+        symbols = pp_symbols(
+            labels, drop_unvoiced_vowels=self.drop_unvoiced_vowels
+        )
+        ids = self._symbols_to_ids(symbols)
+        if add_blank:
+            out: list[int] = [self.blank_id]
+            for token_id in ids:
+                out.append(token_id)
+                out.append(self.blank_id)
+            return out
+        return ids
+
+    def decode(self, ids: list[int]) -> str:
+        tokens: list[str] = []
+        for idx in ids:
+            if idx == self.pad_id or idx == self.blank_id:
+                continue
+            sym = self.id_to_symbol.get(int(idx))
+            if sym is None:
+                continue
+            if sym in ("<bos>", "<eos>"):
+                continue
+            tokens.append(sym)
+        return " ".join(tokens)
+
+
+def create_tokenizer(language: str = "en") -> EnglishTokenizer | JapaneseTokenizer:
+    """Create a language-appropriate tokenizer ('en' or 'ja')."""
+    lang = language.lower().strip()
+    if lang in ("ja", "jp", "japanese"):
+        return JapaneseTokenizer()
+    if lang in ("en", "english"):
+        return EnglishTokenizer()
+    raise ValueError(f"Unsupported language: {language!r}")

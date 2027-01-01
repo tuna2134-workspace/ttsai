@@ -23,7 +23,7 @@ from matcha_dit.config import (
     TrainConfig,
 )
 from matcha_dit.model import MatchaDiT
-from matcha_dit.text import EnglishTokenizer
+from matcha_dit.text import create_tokenizer
 from matcha_dit.vocoder import VocosVocoder
 
 
@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     config = _load_config(checkpoint, ckpt_path)
 
-    tokenizer = EnglishTokenizer()
+    tokenizer = create_tokenizer(getattr(config.model, "language", "en"))
     model = MatchaDiT(config.model)
     model.load_state_dict(
         _extract_state_dict(checkpoint, use_ema=not args.no_ema)

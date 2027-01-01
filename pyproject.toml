@@ -21,6 +21,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ja = [
+    "pyopenjtalk",
+]
 dev = [
     "pytest",
 ]
