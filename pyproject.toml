@@ -18,6 +18,7 @@ dependencies = [
     "numba",
     "g2p-en",
     "einops",
+    "transformers",
 ]
 
 [project.optional-dependencies]

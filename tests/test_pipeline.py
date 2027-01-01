@@ -289,6 +289,72 @@ def test_matcha_dit_loss_and_backward() -> None:
     assert any(g.abs().sum().item() > 0 for g in grads)
 
 
+def test_modernbert_conditioning_and_backward() -> None:
+    torch.manual_seed(8)
+    cfg = _tiny_model_config(vocab_size=64, n_mels=32)
+    cfg.use_bert = True
+    cfg.bert_dim = 64
+
+    dataset = SyntheticTTSDataset(
+        num_samples=4,
+        vocab_size=cfg.vocab_size,
+        n_mels=cfg.n_mels,
+        seed=13,
+        min_text_len=6,
+        max_text_len=12,
+        min_mel_len=20,
+        max_mel_len=40,
+    )
+    batch = tts_collate_fn([dataset[0], dataset[1]])
+    b, t_text = batch["text_ids"].shape
+    bert_feat = torch.randn(b, cfg.bert_dim, t_text)
+
+    model = MatchaDiT(cfg)
+    model.train()
+    # Break adaLN/final zero-init so gradients can flow back through style_cond.
+    for block in model.decoder.blocks:
+        torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.02)
+    torch.nn.init.normal_(
+        model.decoder.final_layer.adaLN_modulation[-1].weight, std=0.02
+    )
+    torch.nn.init.normal_(model.decoder.final_layer.linear.weight, std=0.02)
+
+    losses = model.compute_loss(
+        text_ids=batch["text_ids"],
+        text_lengths=batch["text_lengths"],
+        mel=batch["mel"],
+        mel_lengths=batch["mel_lengths"],
+        bert_feat=bert_feat,
+    )
+    assert torch.isfinite(losses["loss"]).all()
+
+    losses["loss"].backward()
+    bert_proj_grad = model.encoder.bert_proj.weight.grad
+    assert bert_proj_grad is not None
+    assert torch.isfinite(bert_proj_grad).all()
+    assert bert_proj_grad.abs().sum().item() > 0.0
+
+    style_proj_grad = model.decoder.bert_global_proj[-1].weight.grad
+    assert style_proj_grad is not None
+    assert torch.isfinite(style_proj_grad).all()
+    assert style_proj_grad.abs().sum().item() > 0.0
+
+    model.eval()
+    with torch.no_grad():
+        out = model.synthesize(
+            batch["text_ids"],
+            batch["text_lengths"],
+            n_timesteps=3,
+            temperature=0.667,
+            length_scale=1.0,
+            cfg_scale=1.5,
+            solver="midpoint",
+            bert_feat=bert_feat,
+        )
+    assert out["mel"].shape[:2] == (b, cfg.n_mels)
+    assert torch.isfinite(out["mel"]).all()
+
+
 def test_differential_attention_and_backward() -> None:
     torch.manual_seed(5)
     b, t_len, dim, heads = 2, 6, 32, 4

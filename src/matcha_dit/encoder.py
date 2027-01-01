@@ -251,6 +251,10 @@ class TextEncoder(nn.Module):
         self.prenet = ConvPrenet(
             cfg.encoder_dim, kernel_size=5, dropout=cfg.encoder_dropout
         )
+        if cfg.use_bert:
+            self.bert_proj = nn.Conv1d(cfg.bert_dim, cfg.encoder_dim, 1)
+            nn.init.zeros_(self.bert_proj.weight)
+            nn.init.zeros_(self.bert_proj.bias)
         self.blocks = nn.ModuleList(
             [
                 _TransformerBlock(cfg, layer_idx=layer_idx)
@@ -261,7 +265,10 @@ class TextEncoder(nn.Module):
         self.proj_m = nn.Conv1d(cfg.encoder_dim, cfg.n_mels, 1)
 
     def forward(
-        self, x: torch.Tensor, x_lengths: torch.Tensor
+        self,
+        x: torch.Tensor,
+        x_lengths: torch.Tensor,
+        bert_feat: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # x: [B, T_text] long tokens
         b_size, seq_len = x.shape
@@ -272,6 +279,11 @@ class TextEncoder(nn.Module):
         x_mask = valid.unsqueeze(1).to(dtype=h.dtype)  # [B, 1, T]
         h = h.transpose(1, 2) * x_mask
         h = self.prenet(h, x_mask)
+        if self.cfg.use_bert and bert_feat is not None:
+            bert_h = self.bert_proj(
+                bert_feat.to(device=h.device, dtype=h.dtype)
+            )
+            h = h + bert_h * x_mask
         h = h.transpose(1, 2)  # [B, T, C]
 
         token_mask = x_mask.transpose(1, 2)  # [B, T, 1]

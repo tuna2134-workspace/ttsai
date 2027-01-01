@@ -16,6 +16,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
+from matcha_dit.bert import ModernBERTFeatureExtractor, default_bert_model_id
 from matcha_dit.config import (
     AudioConfig,
     ExperimentConfig,
@@ -56,6 +57,8 @@ def _config_from_raw(raw: Any) -> ExperimentConfig | None:
             model_raw = raw.get("model", {})
             if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
                 model_raw = {**model_raw, "use_diff_attn": False}
+            if isinstance(model_raw, dict) and "use_bert" not in model_raw:
+                model_raw = {**model_raw, "use_bert": False}
             return ExperimentConfig(
                 audio=AudioConfig(**raw.get("audio", {})),
                 model=ModelConfig(**model_raw),
@@ -170,6 +173,18 @@ def main(argv: list[str] | None = None) -> None:
     text_ids = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
     text_lengths = torch.tensor([len(ids)], dtype=torch.long, device=device)
 
+    bert_feat = None
+    if getattr(config.model, "use_bert", False):
+        bert_extractor = ModernBERTFeatureExtractor(
+            default_bert_model_id(
+                getattr(config.model, "language", "en"), config.model
+            ),
+            device=device,
+        )
+        bert_feat = bert_extractor.extract(
+            args.text, target_len=len(ids)
+        ).to(device).unsqueeze(0)
+
     with torch.no_grad():
         out = model.synthesize(
             text_ids,
@@ -179,6 +194,7 @@ def main(argv: list[str] | None = None) -> None:
             length_scale=args.length_scale,
             cfg_scale=args.cfg_scale,
             solver=args.solver,
+            bert_feat=bert_feat,
         )
 
     mel = _extract_mel(out)

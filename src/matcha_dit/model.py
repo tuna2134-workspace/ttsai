@@ -47,9 +47,12 @@ class MatchaDiT(nn.Module):
         text_lengths: Tensor,
         mel: Tensor,
         mel_lengths: Tensor,
+        bert_feat: Tensor | None = None,
     ) -> dict[str, Tensor]:
         cfg = self.cfg
-        h, mu_x, x_mask = self.encoder(text_ids, text_lengths)
+        h, mu_x, x_mask = self.encoder(
+            text_ids, text_lengths, bert_feat=bert_feat
+        )
         # h: [B, C, T_x], mu_x: [B, n_mels, T_x], x_mask: [B, 1, T_x]
         b, n_mels, t_text = mu_x.shape
         t_mel = mel.shape[2]
@@ -89,12 +92,20 @@ class MatchaDiT(nn.Module):
         x_t = (1.0 - (1.0 - cfg.sigma_min) * t_exp) * z + t_exp * mel
         u_t = mel - (1.0 - cfg.sigma_min) * z
 
+        style_global: Tensor | None = None
+        if cfg.use_bert and bert_feat is not None:
+            style_global = (
+                bert_feat.to(device=mel.device, dtype=mel.dtype) * x_mask
+            ).sum(dim=-1) / x_mask.sum(dim=-1).clamp(min=1.0)  # [B, bert_dim]
+
         if self.training and cfg.cfg_drop_prob > 0:
             drop_mask = (torch.rand(b, 1, 1, device=mel.device) >= cfg.cfg_drop_prob).to(
                 dtype=mu_y.dtype
             )
             mu_cond = mu_y * drop_mask
             h_cond = h_y * drop_mask
+            if style_global is not None:
+                style_global = style_global * drop_mask.squeeze(-1)
         else:
             mu_cond = mu_y
             h_cond = h_y
@@ -105,6 +116,7 @@ class MatchaDiT(nn.Module):
             t,
             y_mask,
             h_cond=h_cond.to(dtype=x_t.dtype),
+            style_cond=style_global,
         )
         diff_loss = torch.sum(((v_pred - u_t) ** 2) * y_mask) / (
             y_mask.sum() * n_mels
@@ -128,11 +140,14 @@ class MatchaDiT(nn.Module):
         length_scale: float = 1.0,
         cfg_scale: float = 1.5,
         solver: str = "midpoint",
+        bert_feat: Tensor | None = None,
     ) -> dict[str, Tensor]:
         if solver not in ("euler", "midpoint"):
             raise ValueError(f"Unsupported solver: {solver!r}")
 
-        h, mu_x, x_mask = self.encoder(text_ids, text_lengths)
+        h, mu_x, x_mask = self.encoder(
+            text_ids, text_lengths, bert_feat=bert_feat
+        )
 
         log_w = self.duration_predictor(h, x_mask)
         w = torch.exp(log_w.clamp(min=-10.0, max=6.0)) * x_mask * length_scale
@@ -151,6 +166,12 @@ class MatchaDiT(nn.Module):
 
         x = torch.randn_like(mu_y) * temperature * y_mask
 
+        style_global: Tensor | None = None
+        if self.cfg.use_bert and bert_feat is not None:
+            style_global = (
+                bert_feat.to(device=mu_x.device, dtype=mu_x.dtype) * x_mask
+            ).sum(dim=-1) / x_mask.sum(dim=-1).clamp(min=1.0)
+
         b = mu_y.shape[0]
         use_cfg = cfg_scale != 1.0
         if use_cfg:
@@ -159,6 +180,11 @@ class MatchaDiT(nn.Module):
             mu_in = torch.cat([mu_y, zero_mu], dim=0)
             h_in = torch.cat([h_y, zero_h], dim=0)
             mask_in = torch.cat([y_mask, y_mask], dim=0)
+            style_in = (
+                torch.cat([style_global, torch.zeros_like(style_global)], dim=0)
+                if style_global is not None
+                else None
+            )
 
         def velocity(x_cur: Tensor, t_val: float) -> Tensor:
             if use_cfg:
@@ -171,13 +197,21 @@ class MatchaDiT(nn.Module):
                     t_batch,
                     mask_in,
                     h_cond=h_in,
+                    style_cond=style_in,
                 )
                 v_cond, v_uncond = v.chunk(2, dim=0)
                 return v_uncond + cfg_scale * (v_cond - v_uncond)
             t_batch = torch.full(
                 (b,), t_val, device=x_cur.device, dtype=torch.float32
             )
-            return self.decoder(x_cur, mu_y, t_batch, y_mask, h_cond=h_y)
+            return self.decoder(
+                x_cur,
+                mu_y,
+                t_batch,
+                y_mask,
+                h_cond=h_y,
+                style_cond=style_global,
+            )
 
         dt = 1.0 / n_timesteps
         for step in range(n_timesteps):

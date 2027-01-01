@@ -23,6 +23,7 @@ import soundfile as sf
 import torch
 from torch.utils.data import DataLoader, Subset
 
+from matcha_dit.bert import ModernBERTFeatureExtractor, default_bert_model_id
 from matcha_dit.config import (
     AudioConfig,
     ExperimentConfig,
@@ -105,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-diff-attn", action="store_true",
         help="Disable Differential Attention and use standard RoPE attention",
     )
+    parser.add_argument(
+        "--no-bert", action="store_true",
+        help="Disable ModernBERT semantic/emotion conditioning",
+    )
+    parser.add_argument(
+        "--bert-cache-dir", type=str, default=None,
+        help="Directory for cached precomputed ModernBERT features",
+    )
     parser.add_argument("--mel-mean", type=float, default=None)
     parser.add_argument("--mel-std", type=float, default=None)
     parser.add_argument(
@@ -137,6 +146,8 @@ def _apply_model_overrides(cfg: ModelConfig, args: argparse.Namespace) -> None:
         cfg.encoder_layers = int(args.encoder_layers)
     if getattr(args, "no_diff_attn", False):
         cfg.use_diff_attn = False
+    if getattr(args, "no_bert", False):
+        cfg.use_bert = False
 
 
 def _config_from_checkpoint(raw: Any) -> ExperimentConfig | None:
@@ -147,6 +158,8 @@ def _config_from_checkpoint(raw: Any) -> ExperimentConfig | None:
             model_raw = raw.get("model", {})
             if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
                 model_raw = {**model_raw, "use_diff_attn": False}
+            if isinstance(model_raw, dict) and "use_bert" not in model_raw:
+                model_raw = {**model_raw, "use_bert": False}
             return ExperimentConfig(
                 audio=AudioConfig(**raw.get("audio", {})),
                 model=ModelConfig(**model_raw),
@@ -257,6 +270,9 @@ def _evaluate_val_loss(
                     text_lengths = batch["text_lengths"].to(device, non_blocking=True)
                     mel = batch["mel"].to(device, non_blocking=True)
                     mel_lengths = batch["mel_lengths"].to(device, non_blocking=True)
+                    bert_feat = batch.get("bert_feat")
+                    if bert_feat is not None:
+                        bert_feat = bert_feat.to(device, non_blocking=True)
                     batch_size = int(text_ids.shape[0])
                     amp_ctx = (
                         torch.autocast(device_type="cuda", dtype=amp_dtype)
@@ -269,6 +285,7 @@ def _evaluate_val_loss(
                             text_lengths=text_lengths,
                             mel=mel,
                             mel_lengths=mel_lengths,
+                            bert_feat=bert_feat,
                         )
                     for key in totals:
                         totals[key] += _scalar(losses, key) * batch_size
@@ -328,6 +345,7 @@ def _generate_eval_sample(
     output_dir: Path,
     cfg_drop_scale: float = 1.5,
     language: str = "en",
+    bert_extractor: ModernBERTFeatureExtractor | None = None,
 ) -> None:
     if language == "ja":
         sample_text = "水をマレーシアから買わなくてはならないのです。"
@@ -336,6 +354,12 @@ def _generate_eval_sample(
     ids = tokenizer.encode(sample_text, add_blank=True)
     text_ids = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
     text_lengths = torch.tensor([len(ids)], dtype=torch.long, device=device)
+
+    bert_feat = None
+    if model.cfg.use_bert and bert_extractor is not None:
+        bert_feat = bert_extractor.extract(
+            sample_text, target_len=len(ids)
+        ).to(device).unsqueeze(0)
 
     was_training = model.training
     model.eval()
@@ -348,6 +372,7 @@ def _generate_eval_sample(
             length_scale=1.0,
             cfg_scale=cfg_drop_scale,
             solver="midpoint",
+            bert_feat=bert_feat,
         )
     finally:
         model.train(was_training)
@@ -433,6 +458,7 @@ def main(argv: list[str] | None = None) -> None:
             max_mel_len=train_cfg.max_mel_len,
             max_samples=args.max_samples,
             cache_dir=args.cache_dir,
+            bert_cache_dir=args.bert_cache_dir,
         )
     else:
         dataset = LJSpeechDataset(
@@ -442,6 +468,7 @@ def main(argv: list[str] | None = None) -> None:
             max_mel_len=train_cfg.max_mel_len,
             max_samples=args.max_samples,
             cache_dir=args.cache_dir,
+            bert_cache_dir=args.bert_cache_dir,
         )
     if len(dataset) == 0:
         raise RuntimeError("Dataset is empty; check --data-dir or use --synthetic")
@@ -530,6 +557,7 @@ def main(argv: list[str] | None = None) -> None:
 
     eval_vocoder_enabled = bool(args.eval_vocoder)
     vocoder: VocosVocoder | None = None
+    bert_extractor: ModernBERTFeatureExtractor | None = None
 
     print(
         f"Training on {device} | amp={effective_mp if amp_enabled else 'no'} "
@@ -554,6 +582,9 @@ def main(argv: list[str] | None = None) -> None:
         text_lengths = batch["text_lengths"].to(device, non_blocking=True)
         mel = batch["mel"].to(device, non_blocking=True)
         mel_lengths = batch["mel_lengths"].to(device, non_blocking=True)
+        bert_feat = batch.get("bert_feat")
+        if bert_feat is not None:
+            bert_feat = bert_feat.to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
         amp_ctx = (
@@ -567,6 +598,7 @@ def main(argv: list[str] | None = None) -> None:
                 text_lengths=text_lengths,
                 mel=mel,
                 mel_lengths=mel_lengths,
+                bert_feat=bert_feat,
             )
             loss = losses["loss"]
 
@@ -628,6 +660,11 @@ def main(argv: list[str] | None = None) -> None:
                             audio_cfg=audio_cfg,
                             device=device,
                         )
+                    if bert_extractor is None and model_cfg.use_bert:
+                        bert_extractor = ModernBERTFeatureExtractor(
+                            default_bert_model_id(lang, model_cfg),
+                            device=device,
+                        )
                     _generate_eval_sample(
                         ema_model,
                         vocoder,
@@ -637,6 +674,7 @@ def main(argv: list[str] | None = None) -> None:
                         step,
                         output_dir,
                         language=lang,
+                        bert_extractor=bert_extractor,
                     )
                     print(f"Saved evaluation sample for step {step}", flush=True)
                 except Exception as exc:  # pragma: no cover - depends on optional download

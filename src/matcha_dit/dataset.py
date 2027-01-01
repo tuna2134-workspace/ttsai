@@ -224,6 +224,7 @@ class LJSpeechDataset(Dataset):
         add_blank: bool = True,
         cache_mels: bool = False,
         cache_dir: str | Path | None = None,
+        bert_cache_dir: str | Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.audio_cfg = audio_cfg
@@ -234,6 +235,9 @@ class LJSpeechDataset(Dataset):
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.bert_cache_dir = (
+            Path(bert_cache_dir) if bert_cache_dir is not None else None
+        )
 
         self.extractor = MelSpectrogramExtractor(audio_cfg)
 
@@ -289,11 +293,19 @@ class LJSpeechDataset(Dataset):
             mel = mel[:, : self.max_mel_len]
 
         text_ids = torch.tensor(self.encoded_texts[idx], dtype=torch.long)
-        return {
+        item: dict[str, Any] = {
             "text_ids": text_ids,
             "mel": mel,
             "text": text,
         }
+        if self.bert_cache_dir is not None:
+            bert_path = self.bert_cache_dir / f"{utt_id}.pt"
+            if bert_path.exists():
+                bert_feat = torch.load(
+                    bert_path, map_location="cpu", weights_only=True
+                )
+                item["bert_feat"] = bert_feat.to(torch.float32)
+        return item
 
 
 class JSUTDataset(Dataset):
@@ -309,6 +321,7 @@ class JSUTDataset(Dataset):
         add_blank: bool = True,
         cache_dir: str | Path | None = None,
         subsets: tuple[str, ...] | None = None,
+        bert_cache_dir: str | Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.audio_cfg = audio_cfg
@@ -319,6 +332,9 @@ class JSUTDataset(Dataset):
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.subsets = subsets
+        self.bert_cache_dir = (
+            Path(bert_cache_dir) if bert_cache_dir is not None else None
+        )
 
         self.extractor = MelSpectrogramExtractor(audio_cfg)
 
@@ -374,11 +390,19 @@ class JSUTDataset(Dataset):
             mel = mel[:, : self.max_mel_len]
 
         text_ids = torch.tensor(self.encoded_texts[idx], dtype=torch.long)
-        return {
+        item: dict[str, Any] = {
             "text_ids": text_ids,
             "mel": mel,
             "text": text,
         }
+        if self.bert_cache_dir is not None:
+            bert_path = self.bert_cache_dir / f"{utt_id}.pt"
+            if bert_path.exists():
+                bert_feat = torch.load(
+                    bert_path, map_location="cpu", weights_only=True
+                )
+                item["bert_feat"] = bert_feat.to(torch.float32)
+        return item
 
 
 class SyntheticTTSDataset(Dataset):
@@ -468,9 +492,28 @@ def tts_collate_fn(batch: list[dict]) -> dict[str, torch.Tensor]:
         m = item["mel"]
         mel[i, :, : m.shape[-1]] = m.to(torch.float32)
 
-    return {
+    batch_dict: dict[str, torch.Tensor] = {
         "text_ids": text_ids,
         "text_lengths": text_lengths,
         "mel": mel,
         "mel_lengths": mel_lengths,
     }
+
+    if any("bert_feat" in item for item in batch):
+        first_feat = next(
+            item["bert_feat"] for item in batch if "bert_feat" in item
+        )
+        bert_dim = int(first_feat.shape[0])
+        bert_feat = torch.zeros(
+            batch_size, bert_dim, max_text_len, dtype=torch.float32
+        )
+        for i, item in enumerate(batch):
+            feat = item.get("bert_feat")
+            if feat is None:
+                continue
+            feat = feat.to(torch.float32)
+            length = min(feat.shape[-1], max_text_len)
+            bert_feat[i, : feat.shape[0], :length] = feat[:bert_dim, :length]
+        batch_dict["bert_feat"] = bert_feat
+
+    return batch_dict

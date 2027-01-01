@@ -233,6 +233,14 @@ class DiTVelocityEstimator(nn.Module):
         nn.init.normal_(self.local_conv[2].weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.local_conv[2].bias)
         self.time_embed = SinusoidalTimeEmbedding(cfg.dit_dim)
+        if cfg.use_bert:
+            self.bert_global_proj = nn.Sequential(
+                nn.Linear(cfg.bert_dim, cfg.dit_dim),
+                nn.SiLU(),
+                nn.Linear(cfg.dit_dim, cfg.dit_dim),
+            )
+            nn.init.zeros_(self.bert_global_proj[-1].weight)
+            nn.init.zeros_(self.bert_global_proj[-1].bias)
         self.blocks = nn.ModuleList(
             [
                 DiTBlock(
@@ -255,6 +263,7 @@ class DiTVelocityEstimator(nn.Module):
         t: Tensor,
         mask: Tensor,
         h_cond: Tensor | None = None,
+        style_cond: Tensor | None = None,
     ) -> Tensor:
         # x, mu: [B, n_mels, T], t: [B], mask: [B, 1, T] (1=valid, 0=pad)
         key_mask = mask.squeeze(1).to(dtype=torch.bool)  # [B, T]
@@ -275,6 +284,10 @@ class DiTVelocityEstimator(nn.Module):
 
         c = self.time_embed(t.to(device=x.device, dtype=torch.float32))
         c = c.to(dtype=h.dtype)
+        if self.cfg.use_bert and style_cond is not None:
+            c = c + self.bert_global_proj(
+                style_cond.to(device=c.device, dtype=c.dtype)
+            )
 
         for block in self.blocks:
             h = block(h, c, key_mask=key_mask)

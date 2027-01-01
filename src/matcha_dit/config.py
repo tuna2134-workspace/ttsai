@@ -40,6 +40,10 @@ class ModelConfig:
     cfg_drop_prob: float = 0.1
     language: str = "en"
     use_diff_attn: bool = True
+    use_bert: bool = True
+    bert_dim: int = 768
+    bert_model_en: str = "answerdotai/ModernBERT-base"
+    bert_model_ja: str = "sbintuitions/modernbert-ja-130m"
 
 
 @dataclass
@@ -75,6 +79,8 @@ class ExperimentConfig:
         data: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
         if "use_diff_attn" not in data["model"]:
             data["model"]["use_diff_attn"] = False
+        if "use_bert" not in data["model"]:
+            data["model"]["use_bert"] = False
         return cls(
             audio=AudioConfig(**data["audio"]),
             model=ModelConfig(**data["model"]),
