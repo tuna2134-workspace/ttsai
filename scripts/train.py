@@ -414,6 +414,11 @@ def main(argv: list[str] | None = None) -> None:
     model_cfg = ModelConfig(vocab_size=tokenizer.vocab_size)
     model_cfg.language = lang
     _apply_model_overrides(model_cfg, args)
+    if model_cfg.use_bert and args.bert_cache_dir:
+        first_bert = next(Path(args.bert_cache_dir).glob("*.pt"), None)
+        if first_bert is not None:
+            sample_feat = torch.load(first_bert, map_location="cpu", weights_only=True)
+            model_cfg.bert_dim = int(sample_feat.shape[0])
 
     train_cfg = TrainConfig(
         data_dir=args.data_dir,
