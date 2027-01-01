@@ -178,6 +178,7 @@ def train_jsut_diffdit_bert(
     val_split: float = 0.05,
     patience: int = 5,
     run_name: str = "jsut_diffdit_bert",
+    reset_scheduler: bool = False,
 ):
     for path in ("/root/ttsai/src", "/root/ttsai/scripts"):
         if path not in sys.path:
@@ -316,6 +317,8 @@ def train_jsut_diffdit_bert(
     if latest_path.exists():
         print(f"Resuming from {latest_path}", flush=True)
         train_args.extend(["--resume", str(latest_path)])
+        if reset_scheduler:
+            train_args.append("--reset-scheduler")
 
     print(f"Starting training: {' '.join(train_args)}", flush=True)
     train.main(train_args)
@@ -373,6 +376,7 @@ def main(
     val_split: float = 0.05,
     patience: int = 5,
     run_name: str = "jsut_diffdit_bert",
+    reset_scheduler: bool = False,
 ):
     result = train_jsut_diffdit_bert.remote(
         max_steps=max_steps,
@@ -381,6 +385,7 @@ def main(
         val_split=val_split,
         patience=patience,
         run_name=run_name,
+        reset_scheduler=reset_scheduler,
     )
     print(result)
     return result

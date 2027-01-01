@@ -607,6 +607,11 @@ def main(argv: list[str] | None = None) -> None:
             )
             loss = losses["loss"]
 
+        if not torch.isfinite(loss):
+            print(f"Warning: non-finite loss at step {step}; skipping optimizer step.", flush=True)
+            optimizer.zero_grad(set_to_none=True)
+            continue
+
         if scaler is not None:
             scale_before = scaler.get_scale()
             scaler.scale(loss).backward()
