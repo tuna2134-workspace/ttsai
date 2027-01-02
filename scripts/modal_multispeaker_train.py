@@ -107,7 +107,10 @@ def _clean_ja_text(text: str) -> str:
 
 def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
     """Download JVNV from HuggingFace and save WAVs + manifest rows."""
+    import io
     import soundfile as sf
+    import torch
+    import torchaudio
     from datasets import Audio, load_dataset
 
     jvnv_dir = out_root / "jvnv"
@@ -122,24 +125,46 @@ def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
     wav_dir = jvnv_dir / "wav"
     wav_dir.mkdir(parents=True, exist_ok=True)
     print("[JVNV] Loading asahi417/jvnv-emotional-speech-corpus ...", flush=True)
-    ds = load_dataset("asahi417/jvnv-emotional-speech-corpus", split="train")
-    ds = ds.cast_column("audio", Audio(sampling_rate=24000))
+    ds_dict = load_dataset("asahi417/jvnv-emotional-speech-corpus")
 
     rows: list[tuple[str, str, str, str]] = []
-    for idx, ex in enumerate(ds):
-        speaker = str(ex.get("speaker") or ex.get("speaker_id") or "F1").strip()
-        text = str(ex.get("text") or ex.get("transcription") or ex.get("sentence") or "").strip()
-        text = _clean_ja_text(text)
-        if len(text) < 2:
-            continue
-        audio = ex["audio"]
-        arr = audio["array"]
-        sr = int(audio["sampling_rate"])
-        utt_id = f"jvnv_{speaker}_{idx:05d}"
-        wav_path = wav_dir / f"{utt_id}.wav"
-        if not wav_path.exists():
-            sf.write(str(wav_path), arr, sr, subtype="PCM_16")
-        rows.append((utt_id, f"jvnv_{speaker}", str(wav_path), text))
+    idx = 0
+    for split_name, ds in ds_dict.items():
+        ds = ds.cast_column("audio", Audio(decode=False))
+        print(f"[JVNV] Split '{split_name}': {len(ds)} rows, columns={ds.column_names}", flush=True)
+        for ex in ds:
+            idx += 1
+            speaker = str(ex.get("speaker") or ex.get("speaker_id") or "F1").strip()
+            text = str(
+                ex.get("text")
+                or ex.get("transcription")
+                or ex.get("sentence")
+                or ex.get("transcript")
+                or ""
+            ).strip()
+            text = _clean_ja_text(text)
+            if len(text) < 2:
+                continue
+            audio_info = ex["audio"]
+            raw_bytes = audio_info.get("bytes")
+            if raw_bytes is not None:
+                arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            elif audio_info.get("path"):
+                arr, sr = sf.read(audio_info["path"], dtype="float32")
+            else:
+                continue
+            if arr.ndim == 2:
+                arr = arr.mean(axis=1)
+            if sr != 24000:
+                arr = torchaudio.functional.resample(
+                    torch.from_numpy(arr), int(sr), 24000
+                ).numpy()
+                sr = 24000
+            utt_id = f"jvnv_{speaker}_{idx:05d}"
+            wav_path = wav_dir / f"{utt_id}.wav"
+            if not wav_path.exists():
+                sf.write(str(wav_path), arr, sr, subtype="PCM_16")
+            rows.append((utt_id, f"jvnv_{speaker}", str(wav_path), text))
 
     manifest_cache.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     print(f"[JVNV] Prepared {len(rows)} utterances", flush=True)
