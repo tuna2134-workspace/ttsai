@@ -106,15 +106,10 @@ def _clean_ja_text(text: str) -> str:
 
 
 def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
-    """Download JVNV from HuggingFace, save 24kHz WAVs, and transcribe on GPU with litagin/anime-whisper."""
-    import io
-    import soundfile as sf
-    import torch
-    import torchaudio
-    from datasets import Audio, load_dataset
-    from transformers import pipeline
+    """Download litagin/jvnv_corpus_v1_no_nv (official JVNV transcripts, NV removed)."""
+    from huggingface_hub import snapshot_download
 
-    jvnv_dir = out_root / "jvnv"
+    jvnv_dir = out_root / "jvnv_no_nv"
     manifest_cache = jvnv_dir / "rows.json"
     if manifest_cache.exists():
         rows = json.loads(manifest_cache.read_text(encoding="utf-8"))
@@ -122,77 +117,42 @@ def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
             print(f"[JVNV] Reusing cached {len(rows)} utterances", flush=True)
             return [tuple(r) for r in rows]
 
-    jvnv_dir.mkdir(parents=True, exist_ok=True)
-    wav_dir = jvnv_dir / "wav"
-    wav_dir.mkdir(parents=True, exist_ok=True)
-    print("[JVNV] Loading asahi417/jvnv-emotional-speech-corpus ...", flush=True)
-    ds_dict = load_dataset("asahi417/jvnv-emotional-speech-corpus")
-
-    pending: list[tuple[str, str, str]] = []
-    idx = 0
-    for split_name, ds in ds_dict.items():
-        ds = ds.cast_column("audio", Audio(decode=False))
-        print(f"[JVNV] Split '{split_name}': {len(ds)} rows", flush=True)
-        for ex in ds:
-            idx += 1
-            speaker = str(ex.get("speaker_id") or ex.get("speaker") or "F1").strip()
-            audio_info = ex["audio"]
-            raw_bytes = audio_info.get("bytes")
-            if raw_bytes is not None:
-                arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
-            elif audio_info.get("path"):
-                arr, sr = sf.read(audio_info["path"], dtype="float32")
-            else:
-                continue
-            if arr.ndim == 2:
-                arr = arr.mean(axis=1)
-            if sr != 24000:
-                arr = torchaudio.functional.resample(
-                    torch.from_numpy(arr), int(sr), 24000
-                ).numpy()
-                sr = 24000
-            utt_id = f"jvnv_{speaker}_{idx:05d}"
-            wav_path = wav_dir / f"{utt_id}.wav"
-            if not wav_path.exists():
-                sf.write(str(wav_path), arr, sr, subtype="PCM_16")
-            pending.append((utt_id, f"jvnv_{speaker}", str(wav_path)))
-
-    print(f"[JVNV] Transcribing {len(pending)} clips with litagin/anime-whisper on GPU...", flush=True)
-    asr = pipeline(
-        "automatic-speech-recognition",
-        model="litagin/anime-whisper",
-        dtype=torch.float16,
-        device="cuda",
-        batch_size=32,
+    repo_dir = jvnv_dir / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    print("[JVNV] Downloading litagin/jvnv_corpus_v1_no_nv ...", flush=True)
+    snapshot_download(
+        repo_id="litagin/jvnv_corpus_v1_no_nv",
+        repo_type="dataset",
+        local_dir=str(repo_dir),
     )
-    gen_kwargs = {
-        "language": "Japanese",
-        "no_repeat_ngram_size": 0,
-        "repetition_penalty": 1.0,
-    }
-    rows: list[tuple[str, str, str, str]] = []
-    bs = 32
-    for offset in range(0, len(pending), bs):
-        chunk = pending[offset : offset + bs]
-        outputs = asr([c[2] for c in chunk], generate_kwargs=gen_kwargs)
-        if isinstance(outputs, dict):
-            outputs = [outputs]
-        for (utt_id, spk, wav_p), res in zip(chunk, outputs):
-            raw_t = res.get("text", "") if isinstance(res, dict) else str(res)
-            text = _clean_ja_text(raw_t)
-            if len(text) < 2 or len(text) > 120:
-                continue
-            if re.search(r"(.{3,}?)\1{5,}", text):
-                continue
-            rows.append((utt_id, spk, wav_p, text))
-        done = min(offset + bs, len(pending))
-        if done % 320 == 0 or done == len(pending):
-            print(f"[JVNV] Transcribed {done}/{len(pending)}, kept {len(rows)}", flush=True)
 
-    del asr
-    torch.cuda.empty_cache()
+    csv_path = repo_dir / "transcription_no_nv.csv"
+    transcripts: dict[str, str] = {}
+    for line in csv_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or "|" not in line:
+            continue
+        key, text = line.split("|", 1)
+        key = key.strip()
+        text = _clean_ja_text(text)
+        if key and len(text) >= 2:
+            transcripts[key] = text
+    print(f"[JVNV] Loaded {len(transcripts)} official JVNV transcripts", flush=True)
+
+    rows: list[tuple[str, str, str, str]] = []
+    for wav in sorted(repo_dir.rglob("*.wav")):
+        # Example: F1/F1_anger_regular_01.wav -> speaker=F1, key=anger_regular_01
+        spk = wav.parent.name.strip()
+        stem = wav.stem
+        key = stem[len(spk) + 1 :] if stem.startswith(f"{spk}_") else stem
+        text = transcripts.get(key) or transcripts.get(stem)
+        if not text:
+            continue
+        utt_id = f"jvnv_{stem}"
+        rows.append((utt_id, f"jvnv_{spk}", str(wav), text))
+
     manifest_cache.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-    print(f"[JVNV] Prepared {len(rows)} utterances", flush=True)
+    print(f"[JVNV] Prepared {len(rows)} utterances across official JVNV corpus", flush=True)
     return rows
 
 
