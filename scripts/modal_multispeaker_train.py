@@ -106,12 +106,13 @@ def _clean_ja_text(text: str) -> str:
 
 
 def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
-    """Download JVNV from HuggingFace and save WAVs + manifest rows."""
+    """Download JVNV from HuggingFace, save 24kHz WAVs, and transcribe on GPU with litagin/anime-whisper."""
     import io
     import soundfile as sf
     import torch
     import torchaudio
     from datasets import Audio, load_dataset
+    from transformers import pipeline
 
     jvnv_dir = out_root / "jvnv"
     manifest_cache = jvnv_dir / "rows.json"
@@ -127,24 +128,14 @@ def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
     print("[JVNV] Loading asahi417/jvnv-emotional-speech-corpus ...", flush=True)
     ds_dict = load_dataset("asahi417/jvnv-emotional-speech-corpus")
 
-    rows: list[tuple[str, str, str, str]] = []
+    pending: list[tuple[str, str, str]] = []
     idx = 0
     for split_name, ds in ds_dict.items():
         ds = ds.cast_column("audio", Audio(decode=False))
-        print(f"[JVNV] Split '{split_name}': {len(ds)} rows, columns={ds.column_names}", flush=True)
+        print(f"[JVNV] Split '{split_name}': {len(ds)} rows", flush=True)
         for ex in ds:
             idx += 1
-            speaker = str(ex.get("speaker") or ex.get("speaker_id") or "F1").strip()
-            text = str(
-                ex.get("text")
-                or ex.get("transcription")
-                or ex.get("sentence")
-                or ex.get("transcript")
-                or ""
-            ).strip()
-            text = _clean_ja_text(text)
-            if len(text) < 2:
-                continue
+            speaker = str(ex.get("speaker_id") or ex.get("speaker") or "F1").strip()
             audio_info = ex["audio"]
             raw_bytes = audio_info.get("bytes")
             if raw_bytes is not None:
@@ -164,8 +155,42 @@ def _prepare_jvnv(out_root: Path) -> list[tuple[str, str, str, str]]:
             wav_path = wav_dir / f"{utt_id}.wav"
             if not wav_path.exists():
                 sf.write(str(wav_path), arr, sr, subtype="PCM_16")
-            rows.append((utt_id, f"jvnv_{speaker}", str(wav_path), text))
+            pending.append((utt_id, f"jvnv_{speaker}", str(wav_path)))
 
+    print(f"[JVNV] Transcribing {len(pending)} clips with litagin/anime-whisper on GPU...", flush=True)
+    asr = pipeline(
+        "automatic-speech-recognition",
+        model="litagin/anime-whisper",
+        dtype=torch.float16,
+        device="cuda",
+        batch_size=32,
+    )
+    gen_kwargs = {
+        "language": "Japanese",
+        "no_repeat_ngram_size": 0,
+        "repetition_penalty": 1.0,
+    }
+    rows: list[tuple[str, str, str, str]] = []
+    bs = 32
+    for offset in range(0, len(pending), bs):
+        chunk = pending[offset : offset + bs]
+        outputs = asr([c[2] for c in chunk], generate_kwargs=gen_kwargs)
+        if isinstance(outputs, dict):
+            outputs = [outputs]
+        for (utt_id, spk, wav_p), res in zip(chunk, outputs):
+            raw_t = res.get("text", "") if isinstance(res, dict) else str(res)
+            text = _clean_ja_text(raw_t)
+            if len(text) < 2 or len(text) > 120:
+                continue
+            if re.search(r"(.{3,}?)\1{5,}", text):
+                continue
+            rows.append((utt_id, spk, wav_p, text))
+        done = min(offset + bs, len(pending))
+        if done % 320 == 0 or done == len(pending):
+            print(f"[JVNV] Transcribed {done}/{len(pending)}, kept {len(rows)}", flush=True)
+
+    del asr
+    torch.cuda.empty_cache()
     manifest_cache.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     print(f"[JVNV] Prepared {len(rows)} utterances", flush=True)
     return rows
@@ -226,7 +251,12 @@ def _prepare_tsukuyomi(out_root: Path) -> list[tuple[str, str, str, str]]:
 
 
 def _prepare_amitaro(out_root: Path) -> list[tuple[str, str, str, str]]:
-    """Download & parse Amitaro ITA corpora (5 expressive styles) with official ITA transcripts."""
+    """Download & parse Amitaro ITA corpora (5 expressive styles) streaming from ZIPs to avoid long-filename OS errors."""
+    import io
+    import soundfile as sf
+    import torch
+    import torchaudio
+
     ami_dir = out_root / "amitaro"
     manifest_cache = ami_dir / "rows.json"
     if manifest_cache.exists():
@@ -236,6 +266,9 @@ def _prepare_amitaro(out_root: Path) -> list[tuple[str, str, str, str]]:
             return [tuple(r) for r in rows]
 
     ami_dir.mkdir(parents=True, exist_ok=True)
+    wav_out_dir = ami_dir / "wav_24k"
+    wav_out_dir.mkdir(parents=True, exist_ok=True)
+
     # 1. Load official ITA transcripts (RECITATION324_001..324, EMOTION100_001..100)
     ita_texts: dict[str, str] = {}
     for url in ITA_TRANSCRIPT_URLS:
@@ -256,35 +289,78 @@ def _prepare_amitaro(out_root: Path) -> list[tuple[str, str, str, str]]:
 
     rows: list[tuple[str, str, str, str]] = []
     for style, url in AMITARO_URLS:
-        style_dir = ami_dir / style
-        if not style_dir.exists():
-            zip_path = ami_dir / f"{style}.zip"
+        zip_path = ami_dir / f"{style}.zip"
+        if not zip_path.exists():
             if not _download(url, zip_path):
                 continue
-            _extract_zip_cp932(zip_path, style_dir)
-            if zip_path.exists():
-                zip_path.unlink()
 
         style_count = 0
-        for wav in sorted(style_dir.rglob("*.wav")):
-            stem_up = wav.stem.upper()
-            matched_text = None
-            # Match EMOTION100_001 or RECITATION324_001 patterns inside filename
-            m = re.search(r"(EMOTION100_\d{3}|RECITATION324_\d{3})", stem_up)
-            if m and m.group(1) in ita_texts:
-                matched_text = ita_texts[m.group(1)]
-            else:
-                # Some Amitaro zips name files like emoNormal001.wav or recitation001.wav
-                m_emo = re.search(r"EMO[A-Z]*?(\d{3})", stem_up)
-                m_rec = re.search(r"REC(?:ITATION)?[A-Z_]*?(\d{3})", stem_up)
-                if m_emo and f"EMOTION100_{m_emo.group(1)}" in ita_texts:
-                    matched_text = ita_texts[f"EMOTION100_{m_emo.group(1)}"]
-                elif m_rec and f"RECITATION324_{m_rec.group(1)}" in ita_texts:
-                    matched_text = ita_texts[f"RECITATION324_{m_rec.group(1)}"]
-            if matched_text:
-                utt_id = f"amitaro_{style}_{wav.stem}"
-                rows.append((utt_id, "amitaro", str(wav), matched_text))
+        seen_keys: set[str] = set()
+        with zipfile.ZipFile(zip_path) as zf:
+            entries: list[tuple[str, zipfile.ZipInfo]] = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if not (info.flag_bits & 0x800):
+                    try:
+                        name = name.encode("cp437").decode("cp932")
+                    except Exception:
+                        pass
+                if "__MACOSX" in name or not name.lower().endswith(".wav"):
+                    continue
+                entries.append((name, info))
+
+            # Prefer 48k / 44.1k over 16k if both exist in the zip
+            has_hi_sr = any("/48k/" in n.lower() or "/44k/" in n.lower() for n, _ in entries)
+            for name, info in sorted(entries, key=lambda x: x[0]):
+                if has_hi_sr and "/16k/" in name.lower():
+                    continue
+                stem = Path(name).stem
+                stem_up = stem.upper()
+                matched_key = None
+                matched_text = None
+
+                m = re.search(r"(EMOTION100_\d{3}|RECITATION324_\d{3})", stem_up)
+                if m and m.group(1) in ita_texts:
+                    matched_key = m.group(1)
+                    matched_text = ita_texts[matched_key]
+                else:
+                    m_emo = re.search(r"EMO[A-Z]*?(\d{3})", stem_up)
+                    m_rec = re.search(r"REC(?:ITATION)?[A-Z_]*?(\d{3})", stem_up)
+                    if m_emo and f"EMOTION100_{m_emo.group(1)}" in ita_texts:
+                        matched_key = f"EMOTION100_{m_emo.group(1)}"
+                        matched_text = ita_texts[matched_key]
+                    elif m_rec and f"RECITATION324_{m_rec.group(1)}" in ita_texts:
+                        matched_key = f"RECITATION324_{m_rec.group(1)}"
+                        matched_text = ita_texts[matched_key]
+                    elif re.search(r"[ぁ-んァ-ヶ一-龥]", stem):
+                        # Some Amitaro zips use the Japanese transcript itself as the wav filename
+                        cand = _clean_ja_text(stem)
+                        if 2 <= len(cand) <= 120:
+                            matched_key = cand
+                            matched_text = cand
+
+                if not matched_text or matched_key in seen_keys:
+                    continue
+                seen_keys.add(matched_key)
+
+                raw_bytes = zf.read(info)
+                arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+                if arr.ndim == 2:
+                    arr = arr.mean(axis=1)
+                if sr != 24000:
+                    arr = torchaudio.functional.resample(
+                        torch.from_numpy(arr), int(sr), 24000
+                    ).numpy()
+                utt_id = f"amitaro_{style}_{style_count:04d}"
+                out_wav = wav_out_dir / f"{utt_id}.wav"
+                sf.write(str(out_wav), arr, 24000, subtype="PCM_16")
+                rows.append((utt_id, "amitaro", str(out_wav), matched_text))
                 style_count += 1
+
+        if zip_path.exists():
+            zip_path.unlink()
         print(f"[Amitaro:{style}] Matched {style_count} utterances", flush=True)
 
     manifest_cache.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
