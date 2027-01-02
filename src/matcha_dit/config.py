@@ -45,6 +45,9 @@ class ModelConfig:
     bert_dim: int = 768
     bert_model_en: str = "answerdotai/ModernBERT-base"
     bert_model_ja: str = "sbintuitions/modernbert-ja-130m"
+    num_speakers: int = 1
+    speaker_emb_dim: int = 192
+    speaker_names: list[str] = field(default_factory=list)
 
 
 @dataclass

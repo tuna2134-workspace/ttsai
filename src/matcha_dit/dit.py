@@ -243,6 +243,14 @@ class DiTVelocityEstimator(nn.Module):
             )
             nn.init.zeros_(self.bert_global_proj[-1].weight)
             nn.init.zeros_(self.bert_global_proj[-1].bias)
+        if cfg.num_speakers > 1:
+            self.spk_proj = nn.Sequential(
+                nn.Linear(cfg.speaker_emb_dim, cfg.dit_dim),
+                nn.SiLU(),
+                nn.Linear(cfg.dit_dim, cfg.dit_dim),
+            )
+            nn.init.zeros_(self.spk_proj[-1].weight)
+            nn.init.zeros_(self.spk_proj[-1].bias)
         self.blocks = nn.ModuleList(
             [
                 DiTBlock(
@@ -267,6 +275,7 @@ class DiTVelocityEstimator(nn.Module):
         mask: Tensor,
         h_cond: Tensor | None = None,
         style_cond: Tensor | None = None,
+        spk_emb: Tensor | None = None,
     ) -> Tensor:
         # x, mu: [B, n_mels, T], t: [B], mask: [B, 1, T] (1=valid, 0=pad)
         key_mask = mask.squeeze(1).to(dtype=torch.bool)  # [B, T]
@@ -290,6 +299,10 @@ class DiTVelocityEstimator(nn.Module):
         if self.cfg.use_bert and style_cond is not None:
             c = c + self.bert_global_proj(
                 style_cond.to(device=c.device, dtype=c.dtype)
+            )
+        if self.cfg.num_speakers > 1 and spk_emb is not None:
+            c = c + self.spk_proj(
+                spk_emb.to(device=c.device, dtype=c.dtype)
             )
 
         for block in self.blocks:

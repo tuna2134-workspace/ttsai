@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, WeightedRandomSampler
 
 from .audio import MelSpectrogramExtractor, load_audio
 from .config import AudioConfig
@@ -405,6 +405,154 @@ class JSUTDataset(Dataset):
         return item
 
 
+class MultiSpeakerManifestDataset(Dataset):
+    """Multi-speaker dataset reading a unified manifest.
+
+    Each manifest line has the format::
+
+        utt_id|speaker_name|wav_path|text
+    """
+
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        audio_cfg: AudioConfig,
+        tokenizer: EnglishTokenizer | JapaneseTokenizer,
+        max_mel_len: int = 1000,
+        max_samples: int | None = None,
+        add_blank: bool = True,
+        cache_dir: str | Path | None = None,
+        bert_cache_dir: str | Path | None = None,
+    ) -> None:
+        self.manifest_path = Path(manifest_path)
+        self.audio_cfg = audio_cfg
+        self.tokenizer = tokenizer
+        self.max_mel_len = max_mel_len
+        self.add_blank = add_blank
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.bert_cache_dir = (
+            Path(bert_cache_dir) if bert_cache_dir is not None else None
+        )
+
+        self.extractor = MelSpectrogramExtractor(audio_cfg)
+
+        items: list[tuple[str, str, Path, str]] = []
+        with self.manifest_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if max_samples is not None and len(items) >= max_samples:
+                    break
+                parts = line.split("|", maxsplit=3)
+                if len(parts) < 4:
+                    continue
+                utt_id, speaker_name, wav_path_str, text = (
+                    part.strip() for part in parts
+                )
+                if not utt_id or not speaker_name:
+                    continue
+                wav_path = Path(wav_path_str)
+                if not wav_path.is_absolute():
+                    candidate = self.manifest_path.parent / wav_path
+                    if candidate.exists():
+                        wav_path = candidate
+                items.append((utt_id, speaker_name, wav_path, text))
+
+        self.items = items
+        self.speaker_names: list[str] = sorted(
+            {speaker_name for _, speaker_name, _, _ in items}
+        )
+        self.speaker_to_id: dict[str, int] = {
+            name: idx for idx, name in enumerate(self.speaker_names)
+        }
+        self.speaker_ids: list[int] = [
+            self.speaker_to_id[speaker_name]
+            for _, speaker_name, _, _ in items
+        ]
+        # Pre-encode text once to avoid repeated G2P overhead in DataLoader workers.
+        self.encoded_texts: list[list[int]] = [
+            self.tokenizer.encode(text, add_blank=self.add_blank)
+            for _, _, _, text in self.items
+        ]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        utt_id, _, wav_path, text = self.items[idx]
+        mel: torch.Tensor | None = None
+
+        if self.cache_dir is not None:
+            cache_path = self.cache_dir / f"{utt_id}.pt"
+            if cache_path.exists():
+                mel = torch.load(cache_path, map_location="cpu", weights_only=True)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+            else:
+                waveform = load_audio(
+                    wav_path, target_sr=self.audio_cfg.sample_rate
+                )
+                with torch.no_grad():
+                    mel = self.extractor(waveform)
+                    mel = self.extractor.normalize(mel)
+                if mel.dim() == 3:
+                    mel = mel.squeeze(0)
+                mel = mel.to(torch.float32)
+                torch.save(mel.to(torch.float16).cpu(), cache_path)
+
+        if mel is None:
+            waveform = load_audio(wav_path, target_sr=self.audio_cfg.sample_rate)
+            with torch.no_grad():
+                mel = self.extractor(waveform)
+                mel = self.extractor.normalize(mel)
+            if mel.dim() == 3:
+                mel = mel.squeeze(0)
+            mel = mel.to(torch.float32)
+
+        if mel.shape[-1] > self.max_mel_len:
+            mel = mel[:, : self.max_mel_len]
+
+        text_ids = torch.tensor(self.encoded_texts[idx], dtype=torch.long)
+        item: dict[str, Any] = {
+            "text_ids": text_ids,
+            "mel": mel,
+            "text": text,
+            "speaker_id": int(self.speaker_ids[idx]),
+        }
+        if self.bert_cache_dir is not None:
+            bert_path = self.bert_cache_dir / f"{utt_id}.pt"
+            if bert_path.exists():
+                bert_feat = torch.load(
+                    bert_path, map_location="cpu", weights_only=True
+                )
+                item["bert_feat"] = bert_feat.to(torch.float32)
+        return item
+
+
+def build_speaker_balanced_sampler(
+    speaker_ids: list[int], power: float = 0.5
+) -> WeightedRandomSampler:
+    """Build a sampler giving each speaker probability proportional to N_s**power."""
+    if not speaker_ids:
+        raise ValueError("speaker_ids must not be empty")
+    counts: dict[int, int] = {}
+    for speaker_id in speaker_ids:
+        counts[speaker_id] = counts.get(speaker_id, 0) + 1
+    weights = [
+        float(counts[int(speaker_id)]) ** (power - 1.0)
+        for speaker_id in speaker_ids
+    ]
+    return WeightedRandomSampler(
+        weights=torch.tensor(weights, dtype=torch.double),
+        num_samples=len(speaker_ids),
+        replacement=True,
+    )
+
+
 class SyntheticTTSDataset(Dataset):
     """Deterministic synthetic dataset for CPU smoke tests and unit tests."""
 
@@ -515,5 +663,11 @@ def tts_collate_fn(batch: list[dict]) -> dict[str, torch.Tensor]:
             length = min(feat.shape[-1], max_text_len)
             bert_feat[i, : feat.shape[0], :length] = feat[:bert_dim, :length]
         batch_dict["bert_feat"] = bert_feat
+
+    if any("speaker_id" in item for item in batch):
+        batch_dict["speaker_ids"] = torch.tensor(
+            [int(item.get("speaker_id", 0)) for item in batch],
+            dtype=torch.long,
+        )
 
     return batch_dict

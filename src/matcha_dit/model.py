@@ -40,6 +40,26 @@ class MatchaDiT(nn.Module):
         self.encoder = TextEncoder(cfg)
         self.duration_predictor = DurationPredictor(cfg)
         self.decoder = DiTVelocityEstimator(cfg)
+        if cfg.num_speakers > 1:
+            self.speaker_emb = nn.Embedding(
+                cfg.num_speakers, cfg.speaker_emb_dim
+            )
+
+    def _get_spk_emb(
+        self,
+        speaker_ids: Tensor | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> Tensor | None:
+        if self.cfg.num_speakers <= 1:
+            return None
+        if speaker_ids is None:
+            speaker_ids = torch.zeros(
+                batch_size, dtype=torch.long, device=device
+            )
+        return self.speaker_emb(
+            speaker_ids.to(device=device, dtype=torch.long)
+        )
 
     def compute_loss(
         self,
@@ -48,10 +68,12 @@ class MatchaDiT(nn.Module):
         mel: Tensor,
         mel_lengths: Tensor,
         bert_feat: Tensor | None = None,
+        speaker_ids: Tensor | None = None,
     ) -> dict[str, Tensor]:
         cfg = self.cfg
+        spk_emb = self._get_spk_emb(speaker_ids, mel.shape[0], mel.device)
         h, mu_x, x_mask = self.encoder(
-            text_ids, text_lengths, bert_feat=bert_feat
+            text_ids, text_lengths, bert_feat=bert_feat, spk_emb=spk_emb
         )
         # h: [B, C, T_x], mu_x: [B, n_mels, T_x], x_mask: [B, 1, T_x]
         b, n_mels, t_text = mu_x.shape
@@ -76,7 +98,9 @@ class MatchaDiT(nn.Module):
         w = attn.sum(dim=2).unsqueeze(1)  # [B, 1, T_x]
         w_mask = (w > 0).to(dtype=x_mask.dtype) * x_mask
         log_w_gt = torch.log(w.clamp(min=1.0)) * w_mask
-        log_w_pred = self.duration_predictor(h.detach(), x_mask)
+        log_w_pred = self.duration_predictor(
+            h.detach(), x_mask, spk_emb=spk_emb
+        )
         dur_loss = torch.sum(((log_w_pred - log_w_gt) ** 2) * w_mask) / w_mask.sum().clamp(min=1.0)
 
         mu_y = torch.matmul(mu_x, attn.to(dtype=mu_x.dtype)) * y_mask
@@ -106,9 +130,15 @@ class MatchaDiT(nn.Module):
             h_cond = h_y * drop_mask
             if style_global is not None:
                 style_global = style_global * drop_mask.squeeze(-1)
+            spk_cond = (
+                spk_emb * drop_mask.squeeze(-1)
+                if spk_emb is not None
+                else None
+            )
         else:
             mu_cond = mu_y
             h_cond = h_y
+            spk_cond = spk_emb
 
         v_pred = self.decoder(
             x_t,
@@ -117,6 +147,7 @@ class MatchaDiT(nn.Module):
             y_mask,
             h_cond=h_cond.to(dtype=x_t.dtype),
             style_cond=style_global,
+            spk_emb=spk_cond,
         )
         diff_loss = torch.sum(((v_pred - u_t) ** 2) * y_mask) / (
             y_mask.sum() * n_mels
@@ -141,15 +172,19 @@ class MatchaDiT(nn.Module):
         cfg_scale: float = 1.5,
         solver: str = "midpoint",
         bert_feat: Tensor | None = None,
+        speaker_ids: Tensor | None = None,
     ) -> dict[str, Tensor]:
         if solver not in ("euler", "midpoint"):
             raise ValueError(f"Unsupported solver: {solver!r}")
 
+        spk_emb = self._get_spk_emb(
+            speaker_ids, text_ids.shape[0], text_ids.device
+        )
         h, mu_x, x_mask = self.encoder(
-            text_ids, text_lengths, bert_feat=bert_feat
+            text_ids, text_lengths, bert_feat=bert_feat, spk_emb=spk_emb
         )
 
-        log_w = self.duration_predictor(h, x_mask)
+        log_w = self.duration_predictor(h, x_mask, spk_emb=spk_emb)
         w = torch.exp(log_w.clamp(min=-10.0, max=6.0)) * x_mask * length_scale
         w_ceil = torch.ceil(w).clamp(min=1.0) * x_mask  # [B, 1, T_x]
 
@@ -185,6 +220,11 @@ class MatchaDiT(nn.Module):
                 if style_global is not None
                 else None
             )
+            spk_in = (
+                torch.cat([spk_emb, torch.zeros_like(spk_emb)], dim=0)
+                if spk_emb is not None
+                else None
+            )
 
         def velocity(x_cur: Tensor, t_val: float) -> Tensor:
             if use_cfg:
@@ -198,6 +238,7 @@ class MatchaDiT(nn.Module):
                     mask_in,
                     h_cond=h_in,
                     style_cond=style_in,
+                    spk_emb=spk_in,
                 )
                 v_cond, v_uncond = v.chunk(2, dim=0)
                 return v_uncond + cfg_scale * (v_cond - v_uncond)
@@ -211,6 +252,7 @@ class MatchaDiT(nn.Module):
                 y_mask,
                 h_cond=h_y,
                 style_cond=style_global,
+                spk_emb=spk_emb,
             )
 
         dt = 1.0 / n_timesteps

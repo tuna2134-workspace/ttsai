@@ -33,7 +33,9 @@ from matcha_dit.config import (
 from matcha_dit.dataset import (
     JSUTDataset,
     LJSpeechDataset,
+    MultiSpeakerManifestDataset,
     SyntheticTTSDataset,
+    build_speaker_balanced_sampler,
     tts_collate_fn,
 )
 from matcha_dit.model import MatchaDiT
@@ -48,8 +50,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing LJSpeech metadata.csv and wavs/ or JSUT subsets",
     )
     parser.add_argument(
-        "--dataset", type=str, choices=["ljspeech", "jsut"], default="ljspeech",
+        "--dataset", type=str, choices=["ljspeech", "jsut", "manifest"],
+        default="ljspeech",
         help="Dataset format to train on",
+    )
+    parser.add_argument(
+        "--manifest-path", type=str, default=None,
+        help="Path to unified multi-speaker manifest (utt_id|speaker|wav|text)",
+    )
+    parser.add_argument(
+        "--speaker-balance-power", type=float, default=0.5,
+        help="Speaker-balanced sampling power (0.5 = square-root balanced)",
     )
     parser.add_argument(
         "--lang", type=str, choices=["en", "ja"], default=None,
@@ -281,6 +292,9 @@ def _evaluate_val_loss(
                     bert_feat = batch.get("bert_feat")
                     if bert_feat is not None:
                         bert_feat = bert_feat.to(device, non_blocking=True)
+                    speaker_ids = batch.get("speaker_ids")
+                    if speaker_ids is not None:
+                        speaker_ids = speaker_ids.to(device, non_blocking=True)
                     batch_size = int(text_ids.shape[0])
                     amp_ctx = (
                         torch.autocast(device_type="cuda", dtype=amp_dtype)
@@ -294,6 +308,7 @@ def _evaluate_val_loss(
                             mel=mel,
                             mel_lengths=mel_lengths,
                             bert_feat=bert_feat,
+                            speaker_ids=speaker_ids,
                         )
                     for key in totals:
                         totals[key] += _scalar(losses, key) * batch_size
@@ -453,9 +468,6 @@ def main(argv: list[str] | None = None) -> None:
         model_cfg.vocab_size = tokenizer.vocab_size
         model_cfg.language = lang
 
-    config = ExperimentConfig(audio=audio_cfg, model=model_cfg, train=train_cfg)
-    config.save_json(output_dir / "config.json")
-
     if args.synthetic:
         dataset = SyntheticTTSDataset(
             num_samples=args.max_samples if args.max_samples is not None else 64,
@@ -473,6 +485,22 @@ def main(argv: list[str] | None = None) -> None:
             cache_dir=args.cache_dir,
             bert_cache_dir=args.bert_cache_dir,
         )
+    elif args.dataset == "manifest":
+        if args.manifest_path is None:
+            raise ValueError(
+                "--manifest-path is required when --dataset manifest"
+            )
+        dataset = MultiSpeakerManifestDataset(
+            manifest_path=args.manifest_path,
+            audio_cfg=audio_cfg,
+            tokenizer=tokenizer,
+            max_mel_len=train_cfg.max_mel_len,
+            max_samples=args.max_samples,
+            cache_dir=args.cache_dir,
+            bert_cache_dir=args.bert_cache_dir,
+        )
+        model_cfg.num_speakers = len(dataset.speaker_names)
+        model_cfg.speaker_names = list(dataset.speaker_names)
     else:
         dataset = LJSpeechDataset(
             data_dir=args.data_dir,
@@ -485,6 +513,9 @@ def main(argv: list[str] | None = None) -> None:
         )
     if len(dataset) == 0:
         raise RuntimeError("Dataset is empty; check --data-dir or use --synthetic")
+
+    config = ExperimentConfig(audio=audio_cfg, model=model_cfg, train=train_cfg)
+    config.save_json(output_dir / "config.json")
 
     val_loader: DataLoader | None = None
     train_dataset = dataset
@@ -505,10 +536,23 @@ def main(argv: list[str] | None = None) -> None:
             num_workers=0,
         )
 
+    train_sampler = None
+    if args.dataset == "manifest" and not args.synthetic:
+        if isinstance(train_dataset, Subset):
+            train_speaker_ids = [
+                dataset.speaker_ids[int(i)] for i in train_dataset.indices
+            ]
+        else:
+            train_speaker_ids = list(dataset.speaker_ids)
+        train_sampler = build_speaker_balanced_sampler(
+            train_speaker_ids, power=args.speaker_balance_power
+        )
+
     loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
         num_workers=args.num_workers,
         collate_fn=tts_collate_fn,
         pin_memory=(device.type == "cuda"),
@@ -599,6 +643,9 @@ def main(argv: list[str] | None = None) -> None:
         bert_feat = batch.get("bert_feat")
         if bert_feat is not None:
             bert_feat = bert_feat.to(device, non_blocking=True)
+        speaker_ids = batch.get("speaker_ids")
+        if speaker_ids is not None:
+            speaker_ids = speaker_ids.to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
         amp_ctx = (
@@ -613,6 +660,7 @@ def main(argv: list[str] | None = None) -> None:
                 mel=mel,
                 mel_lengths=mel_lengths,
                 bert_feat=bert_feat,
+                speaker_ids=speaker_ids,
             )
             loss = losses["loss"]
 

@@ -4,7 +4,11 @@ import torch
 
 from matcha_dit.audio import MelSpectrogramExtractor
 from matcha_dit.config import AudioConfig, ModelConfig
-from matcha_dit.dataset import SyntheticTTSDataset, tts_collate_fn
+from matcha_dit.dataset import (
+    SyntheticTTSDataset,
+    build_speaker_balanced_sampler,
+    tts_collate_fn,
+)
 from matcha_dit.diff_attn import DifferentialAttention1D
 from matcha_dit.dit import DiTVelocityEstimator
 from matcha_dit.mas import monotonic_align
@@ -353,6 +357,111 @@ def test_modernbert_conditioning_and_backward() -> None:
         )
     assert out["mel"].shape[:2] == (b, cfg.n_mels)
     assert torch.isfinite(out["mel"]).all()
+
+
+def test_multi_speaker_forward_backward_and_synthesize() -> None:
+    torch.manual_seed(9)
+    cfg = _tiny_model_config(vocab_size=64, n_mels=32)
+    cfg.num_speakers = 4
+    cfg.speaker_emb_dim = 16
+    cfg.use_diff_attn = True
+    cfg.use_qk_norm = True
+    cfg.use_bert = True
+    cfg.bert_dim = 64
+    cfg.cfg_drop_prob = 0.1
+
+    dataset = SyntheticTTSDataset(
+        num_samples=4,
+        vocab_size=cfg.vocab_size,
+        n_mels=cfg.n_mels,
+        seed=17,
+        min_text_len=6,
+        max_text_len=12,
+        min_mel_len=20,
+        max_mel_len=40,
+    )
+    batch = tts_collate_fn(
+        [
+            {**dataset[0], "speaker_id": 0},
+            {**dataset[1], "speaker_id": 2},
+        ]
+    )
+    assert "speaker_ids" in batch
+    assert torch.equal(batch["speaker_ids"], torch.tensor([0, 2]))
+    b, t_text = batch["text_ids"].shape
+    bert_feat = torch.randn(b, cfg.bert_dim, t_text)
+
+    model = MatchaDiT(cfg)
+    assert hasattr(model, "speaker_emb")
+    # Break zero-init projections so the speaker embedding receives gradients.
+    torch.nn.init.normal_(model.encoder.spk_proj.weight, std=0.02)
+    torch.nn.init.normal_(model.duration_predictor.spk_proj.weight, std=0.02)
+    torch.nn.init.normal_(model.decoder.spk_proj[-1].weight, std=0.02)
+    for block in model.decoder.blocks:
+        torch.nn.init.normal_(block.adaLN_modulation[-1].weight, std=0.02)
+    torch.nn.init.normal_(
+        model.decoder.final_layer.adaLN_modulation[-1].weight, std=0.02
+    )
+    torch.nn.init.normal_(model.decoder.final_layer.linear.weight, std=0.02)
+
+    model.train()
+    losses = model.compute_loss(
+        text_ids=batch["text_ids"],
+        text_lengths=batch["text_lengths"],
+        mel=batch["mel"],
+        mel_lengths=batch["mel_lengths"],
+        bert_feat=bert_feat,
+        speaker_ids=batch["speaker_ids"],
+    )
+    assert torch.isfinite(losses["loss"]).all()
+    losses["loss"].backward()
+
+    speaker_grad = model.speaker_emb.weight.grad
+    assert speaker_grad is not None
+    assert torch.isfinite(speaker_grad).all()
+    assert speaker_grad.abs().sum().item() > 0.0
+
+    model.eval()
+    with torch.no_grad():
+        out = model.synthesize(
+            batch["text_ids"],
+            batch["text_lengths"],
+            n_timesteps=3,
+            temperature=0.667,
+            length_scale=1.0,
+            cfg_scale=1.5,
+            solver="midpoint",
+            bert_feat=bert_feat,
+            speaker_ids=batch["speaker_ids"],
+        )
+        out_alt = model.synthesize(
+            batch["text_ids"],
+            batch["text_lengths"],
+            n_timesteps=3,
+            temperature=0.667,
+            length_scale=1.0,
+            cfg_scale=1.5,
+            solver="midpoint",
+            bert_feat=bert_feat,
+            speaker_ids=torch.tensor([1, 3], dtype=torch.long),
+        )
+    for result in (out, out_alt):
+        assert result["mel"].shape[:2] == (b, cfg.n_mels)
+        assert torch.isfinite(result["mel"]).all()
+
+    speaker_ids_for_sampler = [0, 0, 0, 0, 1, 1]
+    sampler = build_speaker_balanced_sampler(
+        speaker_ids_for_sampler, power=0.5
+    )
+    weights = sampler.weights
+    assert weights.shape == (len(speaker_ids_for_sampler),)
+    assert torch.allclose(
+        weights[:4], torch.full((4,), 4.0**-0.5, dtype=weights.dtype)
+    )
+    assert torch.allclose(
+        weights[4:], torch.full((2,), 2.0**-0.5, dtype=weights.dtype)
+    )
+    assert len(list(sampler)) == len(speaker_ids_for_sampler)
 
 
 def test_differential_attention_and_backward() -> None:

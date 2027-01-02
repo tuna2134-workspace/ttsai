@@ -40,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--solver", choices=["euler", "midpoint"], default="midpoint"
     )
+    parser.add_argument("--speaker-id", type=int, default=0)
+    parser.add_argument(
+        "--speaker-name", type=str, default=None,
+        help="Speaker name resolved against config.model.speaker_names",
+    )
     parser.add_argument("--vocos-repo", type=str, default="charactr/vocos-mel-24khz")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
@@ -171,6 +176,17 @@ def main(argv: list[str] | None = None) -> None:
     model.to(device)
     model.eval()
 
+    speaker_id = int(args.speaker_id)
+    if args.speaker_name is not None:
+        speaker_names = getattr(config.model, "speaker_names", []) or []
+        if args.speaker_name not in speaker_names:
+            raise ValueError(
+                f"Unknown speaker {args.speaker_name!r}; "
+                f"available speakers: {speaker_names}"
+            )
+        speaker_id = speaker_names.index(args.speaker_name)
+    speaker_ids = torch.tensor([speaker_id], dtype=torch.long, device=device)
+
     ids = tokenizer.encode(args.text, add_blank=True)
     text_ids = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
     text_lengths = torch.tensor([len(ids)], dtype=torch.long, device=device)
@@ -197,6 +213,7 @@ def main(argv: list[str] | None = None) -> None:
             cfg_scale=args.cfg_scale,
             solver=args.solver,
             bert_feat=bert_feat,
+            speaker_ids=speaker_ids,
         )
 
     mel = _extract_mel(out)

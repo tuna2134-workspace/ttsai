@@ -256,6 +256,10 @@ class TextEncoder(nn.Module):
             self.bert_proj = nn.Conv1d(cfg.bert_dim, cfg.encoder_dim, 1)
             nn.init.zeros_(self.bert_proj.weight)
             nn.init.zeros_(self.bert_proj.bias)
+        if cfg.num_speakers > 1:
+            self.spk_proj = nn.Linear(cfg.speaker_emb_dim, cfg.encoder_dim)
+            nn.init.zeros_(self.spk_proj.weight)
+            nn.init.zeros_(self.spk_proj.bias)
         self.blocks = nn.ModuleList(
             [
                 _TransformerBlock(cfg, layer_idx=layer_idx)
@@ -270,6 +274,7 @@ class TextEncoder(nn.Module):
         x: torch.Tensor,
         x_lengths: torch.Tensor,
         bert_feat: torch.Tensor | None = None,
+        spk_emb: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # x: [B, T_text] long tokens
         b_size, seq_len = x.shape
@@ -301,6 +306,10 @@ class TextEncoder(nn.Module):
 
         h = self.final_norm(h) * token_mask
         h = h.transpose(1, 2) * x_mask  # [B, C, T]
+        if self.cfg.num_speakers > 1 and spk_emb is not None:
+            h = h + self.spk_proj(
+                spk_emb.to(device=h.device, dtype=h.dtype)
+            ).unsqueeze(-1) * x_mask
         mu_x = self.proj_m(h) * x_mask  # [B, n_mels, T]
         return h, mu_x, x_mask
 
@@ -308,6 +317,7 @@ class TextEncoder(nn.Module):
 class DurationPredictor(nn.Module):
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
+        self.cfg = cfg
         kernel_size = cfg.duration_predictor_kernel_size
         padding = kernel_size // 2
         channels = cfg.duration_predictor_channels
@@ -322,11 +332,22 @@ class DurationPredictor(nn.Module):
         self.norm2 = nn.LayerNorm(channels)
         self.dropout = nn.Dropout(dropout)
         self.proj = nn.Conv1d(channels, 1, 1)
+        if cfg.num_speakers > 1:
+            self.spk_proj = nn.Linear(cfg.speaker_emb_dim, cfg.encoder_dim)
+            nn.init.zeros_(self.spk_proj.weight)
+            nn.init.zeros_(self.spk_proj.bias)
 
     def forward(
-        self, h: torch.Tensor, x_mask: torch.Tensor
+        self,
+        h: torch.Tensor,
+        x_mask: torch.Tensor,
+        spk_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # h: [B, C, T], x_mask: [B, 1, T]
+        if self.cfg.num_speakers > 1 and spk_emb is not None:
+            h = h + self.spk_proj(
+                spk_emb.to(device=h.device, dtype=h.dtype)
+            ).unsqueeze(-1) * x_mask
         h = h * x_mask
         h = self.conv1(h)
         h = self.norm1(h.transpose(1, 2)).transpose(1, 2)
