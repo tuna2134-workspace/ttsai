@@ -178,16 +178,14 @@ class DifferentialAttention1D(nn.Module):
         )
 
         lambda_1 = torch.exp(
-            torch.sum(self.lambda_q1 * self.lambda_k1, dim=-1).float().clamp(-10.0, 10.0)
+            torch.sum(self.lambda_q1 * self.lambda_k1, dim=-1).float().clamp(-2.0, 1.0)
         )
         lambda_2 = torch.exp(
-            torch.sum(self.lambda_q2 * self.lambda_k2, dim=-1).float().clamp(-10.0, 10.0)
+            torch.sum(self.lambda_q2 * self.lambda_k2, dim=-1).float().clamp(-2.0, 1.0)
         )
-        lambda_full = (lambda_1 - lambda_2 + self.lambda_init).to(
-            dtype=attn1.dtype
-        )
+        lambda_full = lambda_1 - lambda_2 + self.lambda_init
 
-        out = attn1 - lambda_full * attn2
-        out = self.subln(out) * (1.0 - self.lambda_init)
+        out = attn1.float() - lambda_full * attn2.float()
+        out = (self.subln(out) * (1.0 - self.lambda_init)).to(dtype=attn1.dtype)
         out = out.transpose(1, 2).contiguous().view(b, t, self.dim)
         return self.out_proj(out)

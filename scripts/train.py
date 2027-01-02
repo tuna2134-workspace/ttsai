@@ -575,6 +575,7 @@ def main(argv: list[str] | None = None) -> None:
     last_log_time = time.perf_counter()
     best_val_loss = float("inf")
     no_improve_count = 0
+    consecutive_non_finite = 0
 
     for step in range(start_step + 1, args.max_steps + 1):
         try:
@@ -608,8 +609,16 @@ def main(argv: list[str] | None = None) -> None:
             loss = losses["loss"]
 
         if not torch.isfinite(loss):
-            print(f"Warning: non-finite loss at step {step}; skipping optimizer step.", flush=True)
+            consecutive_non_finite += 1
+            print(
+                f"Warning: non-finite loss at step {step} "
+                f"({consecutive_non_finite}/10); skipping optimizer step.",
+                flush=True,
+            )
             optimizer.zero_grad(set_to_none=True)
+            if consecutive_non_finite >= 10:
+                print("Aborting training due to repeated non-finite loss.", flush=True)
+                break
             continue
 
         if scaler is not None:
@@ -633,13 +642,19 @@ def main(argv: list[str] | None = None) -> None:
                 optimizer.step()
                 scheduler.step()
                 stepped = True
+                consecutive_non_finite = 0
             else:
+                consecutive_non_finite += 1
                 print(
-                    f"Warning: non-finite grad_norm at step {step}; skipping optimizer step.",
+                    f"Warning: non-finite grad_norm at step {step} "
+                    f"({consecutive_non_finite}/10); skipping optimizer step.",
                     flush=True,
                 )
                 optimizer.zero_grad(set_to_none=True)
                 stepped = False
+                if consecutive_non_finite >= 10:
+                    print("Aborting training due to repeated non-finite gradients.", flush=True)
+                    break
 
         if stepped:
             ema_decay = min(args.ema_decay, (1.0 + step) / (10.0 + step))
