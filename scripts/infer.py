@@ -57,6 +57,8 @@ def _config_from_raw(raw: Any) -> ExperimentConfig | None:
             model_raw = raw.get("model", {})
             if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
                 model_raw = {**model_raw, "use_diff_attn": False}
+            if isinstance(model_raw, dict) and "use_qk_norm" not in model_raw:
+                model_raw = {**model_raw, "use_qk_norm": False}
             if isinstance(model_raw, dict) and "use_bert" not in model_raw:
                 model_raw = {**model_raw, "use_bert": False}
             return ExperimentConfig(

@@ -107,6 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Differential Attention and use standard RoPE attention",
     )
     parser.add_argument(
+        "--no-qk-norm", action="store_true",
+        help="Disable per-head RMSNorm on Q and K before RoPE",
+    )
+    parser.add_argument(
         "--no-bert", action="store_true",
         help="Disable ModernBERT semantic/emotion conditioning",
     )
@@ -146,6 +150,8 @@ def _apply_model_overrides(cfg: ModelConfig, args: argparse.Namespace) -> None:
         cfg.encoder_layers = int(args.encoder_layers)
     if getattr(args, "no_diff_attn", False):
         cfg.use_diff_attn = False
+    if getattr(args, "no_qk_norm", False):
+        cfg.use_qk_norm = False
     if getattr(args, "no_bert", False):
         cfg.use_bert = False
 
@@ -158,6 +164,8 @@ def _config_from_checkpoint(raw: Any) -> ExperimentConfig | None:
             model_raw = raw.get("model", {})
             if isinstance(model_raw, dict) and "use_diff_attn" not in model_raw:
                 model_raw = {**model_raw, "use_diff_attn": False}
+            if isinstance(model_raw, dict) and "use_qk_norm" not in model_raw:
+                model_raw = {**model_raw, "use_qk_norm": False}
             if isinstance(model_raw, dict) and "use_bert" not in model_raw:
                 model_raw = {**model_raw, "use_bert": False}
             return ExperimentConfig(

@@ -358,28 +358,53 @@ def test_modernbert_conditioning_and_backward() -> None:
 def test_differential_attention_and_backward() -> None:
     torch.manual_seed(5)
     b, t_len, dim, heads = 2, 6, 32, 4
-    attn = DifferentialAttention1D(dim, heads, layer_idx=0, dropout=0.0)
-
-    x = torch.randn(b, t_len, dim, requires_grad=True)
     key_mask = torch.ones(b, 1, 1, t_len, dtype=torch.bool)
     key_mask[0, ..., 4:] = False
 
-    out = attn(x, attn_mask=key_mask)
-    assert out.shape == x.shape
-    assert torch.isfinite(out).all()
+    for use_qk_norm in (True, False):
+        attn = DifferentialAttention1D(
+            dim, heads, layer_idx=0, dropout=0.0, use_qk_norm=use_qk_norm
+        )
 
-    # Masked padding keys must not affect valid query outputs.
-    x_alt = x.detach().clone()
-    x_alt[0, 4:] += 5.0
-    out_alt = attn(x_alt, attn_mask=key_mask)
-    assert torch.allclose(out[0, :4], out_alt[0, :4], atol=1e-5, rtol=1e-5)
+        x = torch.randn(b, t_len, dim, requires_grad=True)
+        out = attn(x, attn_mask=key_mask)
+        assert out.shape == x.shape
+        assert torch.isfinite(out).all()
 
-    out.sum().backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
-    for name in ("lambda_q1", "lambda_k1", "lambda_q2", "lambda_k2"):
-        param = getattr(attn, name)
-        assert param.grad is not None, f"{name} has no gradient"
-        assert torch.isfinite(param.grad).all(), f"{name} gradient is not finite"
+        # Masked padding keys must not affect valid query outputs.
+        x_alt = x.detach().clone()
+        x_alt[0, 4:] += 5.0
+        out_alt = attn(x_alt, attn_mask=key_mask)
+        assert torch.allclose(out[0, :4], out_alt[0, :4], atol=1e-5, rtol=1e-5)
+
+        out.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        for name in ("lambda_q1", "lambda_k1", "lambda_q2", "lambda_k2"):
+            param = getattr(attn, name)
+            assert param.grad is not None, f"{name} has no gradient"
+            assert torch.isfinite(param.grad).all(), f"{name} gradient is not finite"
+        if use_qk_norm:
+            for name in ("q1_norm", "k1_norm", "q2_norm", "k2_norm"):
+                norm = getattr(attn, name)
+                assert norm.weight.grad is not None, f"{name} has no gradient"
+                assert torch.isfinite(norm.weight.grad).all(), (
+                    f"{name} gradient is not finite"
+                )
+
+        # Large-magnitude inputs must still produce finite outputs.
+        attn.zero_grad(set_to_none=True)
+        x_big = (x.detach() * 1e3).requires_grad_(True)
+        out_big = attn(x_big, attn_mask=key_mask)
+        assert torch.isfinite(out_big).all()
+        if use_qk_norm:
+            out_big.sum().backward()
+            assert x_big.grad is not None and torch.isfinite(x_big.grad).all()
+            for name in ("q1_norm", "k1_norm", "q2_norm", "k2_norm"):
+                norm = getattr(attn, name)
+                assert norm.weight.grad is not None, f"{name} has no gradient"
+                assert torch.isfinite(norm.weight.grad).all(), (
+                    f"{name} gradient is not finite"
+                )
 
     # MatchaDiT must work with differential attention enabled and disabled.
     dataset = SyntheticTTSDataset(

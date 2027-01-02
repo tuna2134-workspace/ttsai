@@ -205,6 +205,7 @@ class _TransformerBlock(nn.Module):
                 cfg.encoder_heads,
                 layer_idx=layer_idx,
                 dropout=cfg.encoder_dropout,
+                use_qk_norm=cfg.use_qk_norm,
             )
         else:
             self.attn = _RoPEAttention(

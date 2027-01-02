@@ -40,6 +40,7 @@ class ModelConfig:
     cfg_drop_prob: float = 0.1
     language: str = "en"
     use_diff_attn: bool = True
+    use_qk_norm: bool = True
     use_bert: bool = True
     bert_dim: int = 768
     bert_model_en: str = "answerdotai/ModernBERT-base"
@@ -79,6 +80,8 @@ class ExperimentConfig:
         data: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
         if "use_diff_attn" not in data["model"]:
             data["model"]["use_diff_attn"] = False
+        if "use_qk_norm" not in data["model"]:
+            data["model"]["use_qk_norm"] = False
         if "use_bert" not in data["model"]:
             data["model"]["use_bert"] = False
         return cls(

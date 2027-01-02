@@ -103,6 +103,7 @@ class DiTBlock(nn.Module):
         dropout: float = 0.0,
         layer_idx: int = 0,
         use_diff_attn: bool = True,
+        use_qk_norm: bool = True,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -123,7 +124,8 @@ class DiTBlock(nn.Module):
 
         if use_diff_attn:
             self.diff_attn = DifferentialAttention1D(
-                dim, num_heads, layer_idx=layer_idx, dropout=dropout
+                dim, num_heads, layer_idx=layer_idx, dropout=dropout,
+                use_qk_norm=use_qk_norm,
             )
         else:
             self.qkv = nn.Linear(dim, 3 * dim)
@@ -250,6 +252,7 @@ class DiTVelocityEstimator(nn.Module):
                     dropout=cfg.dit_dropout,
                     layer_idx=layer_idx,
                     use_diff_attn=cfg.use_diff_attn,
+                    use_qk_norm=cfg.use_qk_norm,
                 )
                 for layer_idx in range(cfg.dit_layers)
             ]

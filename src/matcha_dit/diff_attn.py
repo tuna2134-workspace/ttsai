@@ -110,6 +110,7 @@ class DifferentialAttention1D(nn.Module):
         num_heads: int,
         layer_idx: int = 0,
         dropout: float = 0.0,
+        use_qk_norm: bool = True,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -126,6 +127,12 @@ class DifferentialAttention1D(nn.Module):
         self.head_dim = head_dim
         self.half_head_dim = head_dim // 2
         self.dropout = dropout
+        self.use_qk_norm = use_qk_norm
+        if self.use_qk_norm:
+            self.q1_norm = RMSNorm(self.half_head_dim, eps=1e-5)
+            self.k1_norm = RMSNorm(self.half_head_dim, eps=1e-5)
+            self.q2_norm = RMSNorm(self.half_head_dim, eps=1e-5)
+            self.k2_norm = RMSNorm(self.half_head_dim, eps=1e-5)
 
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
@@ -164,6 +171,12 @@ class DifferentialAttention1D(nn.Module):
         k2 = k2.transpose(1, 2)
 
         v = self.v_proj(x).view(b, t, h, d).transpose(1, 2)  # [B, H, T, d]
+
+        if self.use_qk_norm:
+            q1 = self.q1_norm(q1)
+            k1 = self.k1_norm(k1)
+            q2 = self.q2_norm(q2)
+            k2 = self.k2_norm(k2)
 
         cos, sin = self.rope(t, x.device, q1.dtype)
         q1, k1 = _apply_rope(q1, k1, cos, sin)
